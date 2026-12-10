@@ -18,11 +18,16 @@ pub struct ChooseItem {
 
 pub enum Dialog {
     ChooseDetails { items: Vec<ChooseItem>, sel: usize, width: Entity<TextInput> },
-    Options { pending: String, theme: String },
+    Options { pending: String, theme: String, anims: bool },
 }
 
 const START_PAGES: [&str; 2] = [super::places::HOME, super::places::THIS_PC];
 const THEMES: [&str; 3] = ["Use system setting", "Dark", "Light"];
+
+/// Entrance animations of folder contents (rows, cards, drives) on navigation. On by default.
+pub fn folder_animations() -> bool {
+    super::prefs::bool("folderAnimations", true)
+}
 
 fn current_theme() -> String {
     match super::prefs::raw("theme").as_deref() {
@@ -174,14 +179,17 @@ impl Explorer {
         }
         self.close_menu(cx);
         self.hide_tip(cx);
-        self.dialog = Some(Dialog::Options { pending: super::start_page(), theme: current_theme() });
+        self.dialog = Some(Dialog::Options { pending: super::start_page(), theme: current_theme(), anims: folder_animations() });
         self.dialog_generation += 1;
         window.focus(&self.dialog_focus, cx);
         cx.notify();
     }
 
     fn apply_options(&mut self, cx: &mut Context<Self>) {
-        if let Some(Dialog::Options { pending, theme }) = self.dialog.as_ref() {
+        if let Some(Dialog::Options { pending, theme, anims }) = self.dialog.as_ref() {
+            if *anims != folder_animations() {
+                super::prefs::set_json("folderAnimations", &serde_json::Value::Bool(*anims));
+            }
             if START_PAGES.contains(&pending.as_str()) {
                 super::prefs::set_raw("startPage", pending.clone());
             }
@@ -202,7 +210,7 @@ impl Explorer {
     }
 
     fn options_combo_menu(&mut self, which: &'static str, cx: &mut Context<Self>) {
-        let Some(Dialog::Options { pending, theme }) = self.dialog.as_ref() else { return };
+        let Some(Dialog::Options { pending, theme, .. }) = self.dialog.as_ref() else { return };
         let (choices, current): (&[&str], String) = if which == "opt-theme" { (&THEMES, theme.clone()) } else { (&START_PAGES, pending.clone()) };
         let entries = choices
             .iter()
@@ -210,7 +218,7 @@ impl Explorer {
                 let checked = current == *value;
                 let value = value.to_string();
                 super::menu::item(value.clone(), move |this, _, cx| {
-                    if let Some(Dialog::Options { pending, theme }) = this.dialog.as_mut() {
+                    if let Some(Dialog::Options { pending, theme, .. }) = this.dialog.as_mut() {
                         if which == "opt-theme" {
                             *theme = value.clone();
                         } else {
@@ -258,6 +266,47 @@ impl Explorer {
             }))
             .child(value)
             .child(gpui::svg().path(super::assets::COMBO_CHEVRON).size(px(12.)).flex_none().text_color(theme::c(0xcfcfcf)))
+            .into_any_element()
+    }
+
+    /// Windows 11 toggle switch ("On"/"Off" label, 40×20 pill).
+    fn options_toggle(&mut self, on: bool, cx: &mut Context<Self>) -> AnyElement {
+        let accent = self.accent_light;
+        let pill = div()
+            .relative()
+            .flex_none()
+            .w(px(40.))
+            .h(px(20.))
+            .rounded(px(10.))
+            .border_1()
+            .when(on, |el| el.bg(accent).border_color(accent))
+            .when(!on, |el| el.bg(theme::pick(0x272727, 0xf6f6f6)).border_color(theme::c(0xcfcfcf)))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .left(px(if on { 23. } else { 4. }))
+                    .size(px(10.))
+                    .rounded(px(5.))
+                    .bg(if on { theme::c(0x000000) } else { theme::c(0xcfcfcf) }),
+            );
+        div()
+            .id("opt-anims")
+            .cursor_pointer()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(12.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_menu(cx);
+                if let Some(Dialog::Options { anims, .. }) = this.dialog.as_mut() {
+                    *anims = !*anims;
+                }
+                cx.notify();
+            }))
+            .child(div().text_size(px(14.)).child(if on { "On" } else { "Off" }))
+            .child(pill)
             .into_any_element()
     }
 
@@ -454,12 +503,13 @@ impl Explorer {
     }
 
     fn render_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Dialog::Options { pending, theme: theme_choice }) = self.dialog.as_ref() else { return div().into_any_element() };
-        let (pending, theme_choice) = (pending.clone(), theme_choice.clone());
+        let Some(Dialog::Options { pending, theme: theme_choice, anims }) = self.dialog.as_ref() else { return div().into_any_element() };
+        let (pending, theme_choice, anims) = (pending.clone(), theme_choice.clone(), *anims);
         let saved = super::start_page();
         let accent = self.accent_light;
         let start_combo = self.options_combo("opt-start-page", pending.clone(), cx);
         let theme_combo = self.options_combo("opt-theme", theme_choice.clone(), cx);
+        let anims_toggle = self.options_toggle(anims, cx);
         let body = div()
             .flex()
             .flex_col()
@@ -470,8 +520,10 @@ impl Explorer {
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).mb(px(8.)).child("General"))
             .child(Self::options_card("Open File Rexplorer to", "Page shown in new windows and tabs", start_combo))
             .child(div().h(px(4.)))
-            .child(Self::options_card("App theme", "Dark, light, or follow Windows", theme_combo));
-        let can_apply = pending != saved || theme_choice != current_theme();
+            .child(Self::options_card("App theme", "Dark, light, or follow Windows", theme_combo))
+            .child(div().h(px(4.)))
+            .child(Self::options_card("Folder animations", "Files and folders appear with an animation", anims_toggle));
+        let can_apply = pending != saved || theme_choice != current_theme() || anims != folder_animations();
         let footer = div()
             .flex()
             .items_center()

@@ -38,6 +38,12 @@ pub struct ColMove {
     pub start_x: f32,
     pub active: bool,
     pub target: usize,
+    /// Live reorder preview: each column's horizontal offset (animated from, to) and the
+    /// generation of the current slide animation.
+    pub shifts: std::collections::HashMap<ColId, (f32, f32)>,
+    pub gen: u64,
+    /// Header bounds (left, width) taken when the drag starts, before any column slides.
+    pub snap: Vec<(f32, f32)>,
 }
 
 pub struct Tip {
@@ -469,22 +475,83 @@ impl Explorer {
             return;
         }
         mv.active = true;
-        let map = self.bounds.borrow();
-        let mut target = self.columns.len();
-        for (i, c) in self.columns.iter().enumerate() {
-            if let Some(b) = map.get(&format!("hdr-{}", c.id())) {
-                let mid = f32::from(b.left()) + f32::from(b.size.width) / 2.;
-                if x < mid {
-                    target = i;
-                    break;
-                }
+        if mv.snap.is_empty() {
+            let map = self.bounds.borrow();
+            let snap: Vec<(f32, f32)> = self
+                .columns
+                .iter()
+                .map(|c| map.get(&format!("hdr-{}", c.id())).map(|b| (f32::from(b.left()), f32::from(b.size.width))).unwrap_or((0., 0.)))
+                .collect();
+            drop(map);
+            if let Some(mv) = self.col_move.as_mut() {
+                mv.snap = snap;
             }
         }
-        drop(map);
-        if let Some(mv) = self.col_move.as_mut() {
-            mv.target = target;
+        let snap = self.col_move.as_ref().map(|m| m.snap.clone()).unwrap_or_default();
+        let mut target = self.columns.len();
+        for (i, (left, w)) in snap.iter().enumerate() {
+            if x < left + w / 2. {
+                target = i;
+                break;
+            }
+        }
+        let first = !self.col_move.as_ref().is_some_and(|m| !m.shifts.is_empty());
+        let changed = first || self.col_move.as_ref().is_some_and(|m| m.target != target);
+        if changed {
+            let from = self.col_move.as_ref().and_then(|m| self.columns.iter().position(|c| *c == m.col));
+            let new = from.map(|f| self.col_shifts(f, target)).unwrap_or_default();
+            if let Some(mv) = self.col_move.as_mut() {
+                mv.target = target;
+                mv.gen += 1;
+                mv.shifts = new.into_iter().map(|(c, to)| {
+                    let prev = mv.shifts.get(&c).map(|s| s.1).unwrap_or(0.);
+                    (c, (prev, to))
+                }).collect();
+            }
         }
         cx.notify();
+    }
+
+    /// Offsets that show the columns in their dropped order while the header is dragged: the
+    /// columns between the old and new place slide over by the dragged column's width.
+    fn col_shifts(&self, from: usize, target: usize) -> std::collections::HashMap<ColId, f32> {
+        let to = if target > from { target - 1 } else { target }.min(self.columns.len() - 1);
+        let wd = self.col_width(&self.columns[from]);
+        self.columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let s = if i == from {
+                    if to > from {
+                        (from + 1..=to).map(|j| self.col_width(&self.columns[j])).sum()
+                    } else {
+                        -(to..from).map(|j| self.col_width(&self.columns[j])).sum::<f32>()
+                    }
+                } else if to > from && i > from && i <= to {
+                    -wd
+                } else if to < from && i >= to && i < from {
+                    wd
+                } else {
+                    0.
+                };
+                (c.clone(), s)
+            })
+            .collect()
+    }
+
+    /// Wraps a header or row cell so it slides to its preview place during a column drag.
+    pub(super) fn col_shifted(&self, el: AnyElement, col: &ColId, key: &str, full_h: bool) -> AnyElement {
+        let Some(mv) = self.col_move.as_ref().filter(|m| m.active && !m.shifts.is_empty()) else { return el };
+        let (from, to) = mv.shifts.get(col).copied().unwrap_or((0., 0.));
+        let w = div().relative().flex_none().when(full_h, |d| d.h_full()).child(el);
+        if from == to {
+            return w.left(px(to)).into_any_element();
+        }
+        let ease = anim::fluent_out();
+        w.with_animation(SharedString::from(format!("cs-{key}-{}", mv.gen)), Animation::new(Duration::from_millis(180)), move |el, t| {
+            el.left(px(from + (to - from) * ease(t)))
+        })
+        .into_any_element()
     }
 
     pub(super) fn col_move_finish(&mut self, cx: &mut Context<Self>) -> bool {
@@ -502,39 +569,33 @@ impl Explorer {
         true
     }
 
+    /// File Explorer's header drag image: the dragged header as a solid gray block that keeps the
+    /// grab offset and slides horizontally over the other headers (no insertion marker).
     pub(super) fn render_col_move(&self, window: &Window) -> Option<AnyElement> {
         let mv = self.col_move.as_ref().filter(|m| m.active)?;
-        let map = self.bounds.borrow();
-        let hdr = map.get(&format!("hdr-{}", mv.col.id())).copied()?;
-        let marker_x = if mv.target < self.columns.len() {
-            map.get(&format!("hdr-{}", self.columns[mv.target].id())).map(|b| b.left())
-        } else {
-            self.columns.last().and_then(|c| map.get(&format!("hdr-{}", c.id()))).map(|b| b.right())
-        }?;
-        let mouse = window.mouse_position();
+        let hdr = self.bounds.borrow().get(&format!("hdr-{}", mv.col.id())).copied()?;
+        // Original place of the dragged header (its tracked bounds slide with the preview).
+        let i = self.columns.iter().position(|c| *c == mv.col)?;
+        let (left, _) = mv.snap.get(i).copied()?;
+        let hdr = Bounds::new(point(px(left), hdr.top()), hdr.size);
+        let dx = window.mouse_position().x - px(mv.start_x);
         let title = self.column_title(&mv.col);
         Some(
             div()
-                .child(
-                    div()
-                        .absolute()
-                        .left(mouse.x - hdr.size.width / 2.)
-                        .top(hdr.top())
-                        .w(hdr.size.width)
-                        .h(hdr.size.height)
-                        .flex()
-                        .items_center()
-                        .px(px(8.))
-                        .bg(theme::pick(0x2b2b2b, 0xf9f9f9))
-                        .border_1()
-                        .border_color(theme::c(0x454545))
-                        .text_size(px(12.))
-                        .opacity(0.92)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(title),
-                )
-                .child(div().absolute().left(marker_x - px(1.)).top(hdr.top()).w(px(2.)).h(hdr.size.height).bg(self.accent_light))
+                .absolute()
+                .left(hdr.left() + dx)
+                .top(hdr.top())
+                .w(hdr.size.width)
+                .h(hdr.size.height)
+                .flex()
+                .items_center()
+                .pl(px(7.))
+                .bg(theme::pick(0x838383, 0xb9b9b9))
+                .text_size(px(12.))
+                .text_color(theme::pick(0xffffff, 0x000000))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(title)
                 .into_any_element(),
         )
     }

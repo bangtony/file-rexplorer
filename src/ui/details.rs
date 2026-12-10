@@ -288,8 +288,7 @@ impl Explorer {
             let (c_sort, c_menu, c_filter, c_resize) = (col.clone(), col.clone(), col.clone(), col.clone());
             let filter_key = format!("col-filter-{}", col.id());
             let group = SharedString::from(format!("col-hdr-{i}"));
-            cells.push(
-                div()
+            let cell = div()
                     .id(("col", i))
                     .group(group.clone())
                     .relative()
@@ -308,7 +307,7 @@ impl Explorer {
                         let c = col.clone();
                         move |this, e: &MouseDownEvent, _, _| {
                             this.suppress_header_click = false;
-                            this.col_move = Some(super::interact::ColMove { col: c.clone(), start_x: f32::from(e.position.x), active: false, target: 0 });
+                            this.col_move = Some(super::interact::ColMove { col: c.clone(), start_x: f32::from(e.position.x), active: false, target: 0, shifts: Default::default(), gen: 0, snap: Vec::new() });
                         }
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -317,7 +316,7 @@ impl Explorer {
                         }
                         this.sort_by(c_sort.clone(), cx);
                     }))
-                    .when(self.col_move.as_ref().is_some_and(|m| m.active && m.col == col), |el| el.opacity(0.4))
+                    .when(self.col_move.as_ref().is_some_and(|m| m.active && m.col == col), |el| el.opacity(0.))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         this.header_menu(Some(c_menu.clone()), e.position, cx);
@@ -384,8 +383,8 @@ impl Explorer {
                                 this.col_drag = Some((c_resize.clone(), f32::from(e.position.x), w));
                             })),
                     )
-                    .into_any_element(),
-            );
+                    .into_any_element();
+            cells.push(self.col_shifted(cell, &col, &format!("h{i}"), true));
         }
         div()
             .id("details-header")
@@ -550,8 +549,7 @@ impl Explorer {
             if ci == last {
                 w -= 5.;
             }
-            if *col == ColId::Name {
-                row = row.child(
+            let cell = if *col == ColId::Name {
                     div()
                         .flex()
                         .flex_none()
@@ -568,12 +566,11 @@ impl Explorer {
                         .child(match self.is_renaming(&e.path).then(|| self.render_rename_box(false)).flatten() {
                             Some(b) => b,
                             None => div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(theme::c(0xffffff)).child(name.clone()).into_any_element(),
-                        }),
-                );
+                        })
+                        .into_any_element()
             } else {
                 let text = column_text(col, &e, &self.props);
                 let right = *col == ColId::Size;
-                row = row.child(
                     div()
                         .flex()
                         .flex_none()
@@ -583,9 +580,10 @@ impl Explorer {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_color(theme::c(0xd2d2d2))
-                        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text)),
-                );
-            }
+                        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text))
+                        .into_any_element()
+            };
+            row = row.child(self.col_shifted(cell, col, &format!("r{ix}-{ci}"), false));
         }
         row.into_any_element()
     }
@@ -759,6 +757,11 @@ impl Explorer {
     fn render_vitem(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let el = self.render_vitem_inner(ix, cx);
         let Some((kind, seq)) = self.tab().nav_anim else { return el };
+        // Options → Folder animations turns these off in folders only; Home and This PC always animate.
+        let dashboard = matches!(self.tab().path.as_str(), super::places::HOME | super::places::THIS_PC);
+        if !dashboard && !super::dialog::folder_animations() {
+            return el;
+        }
         let first = self.anim_first;
         if ix < first {
             return el;
