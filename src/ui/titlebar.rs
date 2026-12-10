@@ -1,0 +1,197 @@
+use gpui::{div, img, prelude::*, px, svg, AnyElement, Context, MouseButton, MouseDownEvent, SharedString, Window, WindowControlArea};
+
+use std::time::Duration;
+
+use gpui::{Animation, AnimationExt};
+
+use super::anim;
+use super::assets;
+use super::explorer::Explorer;
+use super::icons::small_icon;
+use super::theme;
+
+/// Inverted bottom corner of the active tab. Like the 0.1.0 radial-gradient, the cut-out is transparent,
+/// so a hovered neighbour tab shows through instead of a titlebar-coloured notch.
+fn flare(left: bool) -> impl IntoElement {
+    let f = px(theme::FLARE);
+    let shape = svg().path(if left { assets::TAB_FLARE_L } else { assets::TAB_FLARE_R }).size(f).text_color(theme::tab_active_bg());
+    let corner = div().absolute().bottom_0().size(f).child(shape);
+    if left { corner.left(-f) } else { corner.right(-f) }
+}
+
+fn window_button(id: &'static str, icon: &'static str, area: WindowControlArea, close: bool) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(45.))
+        .h(px(32.))
+        .window_control_area(area)
+        .hover(move |s| if close { s.bg(theme::close_hover()) } else { s.bg(theme::subtle_hover()) })
+        .child(svg().path(icon).size(px(10.)).text_color(theme::chrome_text()))
+}
+
+impl Explorer {
+    fn render_tab(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let tab = &self.tabs[index];
+        let id = tab.id;
+        let active = index == self.active;
+        let title: SharedString = match &tab.search {
+            Some(q) => format!("Search: {q}").into(),
+            None => self.places.tab_title(&tab.path).into(),
+        };
+        let key = self.places.icon_key(&tab.path);
+        let icon = small_icon(cx, &key, true);
+
+        let mut el = div()
+            .id(("tab", id))
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(theme::TAB_H))
+            .w(px(theme::TAB_W))
+            .min_w(px(theme::TAB_MIN_W))
+            .flex_shrink(1.)
+            .pl(px(11.))
+            .pr(px(8.))
+            .rounded_t(px(8.))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.switch_tab(id, cx)))
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_tab(id, window, cx)))
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(move |this, e: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
+                if !e.bounds.contains(&e.event.position) || this.tabs.get(this.active).is_some_and(|t| t.id == id) {
+                    if this.tab_drop_timer.is_some_and(|(t, _)| t == id) && !e.bounds.contains(&e.event.position) {
+                        this.tab_drop_timer = None;
+                    }
+                    return;
+                }
+                if this.tab_drop_timer.is_some_and(|(t, _)| t == id) {
+                    return;
+                }
+                let generation = this.tab_drop_timer.map(|(_, g)| g + 1).unwrap_or(1);
+                this.tab_drop_timer = Some((id, generation));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(420)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.tab_drop_timer == Some((id, generation)) {
+                            this.tab_drop_timer = None;
+                            this.switch_tab(id, cx);
+                        }
+                    });
+                })
+                .detach();
+            }));
+        if active {
+            el = el.bg(theme::tab_active_bg()).text_color(theme::white()).child(flare(true)).child(flare(false));
+        } else {
+            el = el.text_color(theme::tab_text()).hover(|s| s.bg(theme::tab_hover_bg()).text_color(theme::tab_text_hover()));
+        }
+        let el = el.child(match icon {
+            Some(image) => img(image).size(px(16.)).flex_none().into_any_element(),
+            None => div().size(px(16.)).flex_none().into_any_element(),
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .id(("tab-close", id))
+                .cursor_pointer()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(24.))
+                .h(px(22.))
+                .rounded(px(4.))
+                .hover(|s| s.bg(theme::subtle_hover()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| this.close_tab(id, window, cx)))
+                .child(svg().path(assets::TAB_CLOSE).size(px(11.)).text_color(theme::c(0xefefef))),
+        );
+        if self.closing_tabs.contains(&id) {
+            // win11-tab-close: 140 ms cubic-bezier(0.4, 0, 1, 1), shrink + fade + drop 5 px.
+            let ease = anim::css_bezier(0.4, 0.0, 1.0, 1.0);
+            return el
+                .overflow_hidden()
+                .with_animation(("tab-close", id), Animation::new(Duration::from_millis(140)), move |el, t| {
+                    let k = 1.0 - ease(t);
+                    el.opacity(k).max_w(px(theme::TAB_W * k)).min_w(px(theme::TAB_MIN_W * k)).pl(px(11. * k)).pr(px(8. * k)).mt(px(10. * (1. - k)))
+                })
+                .into_any_element();
+        }
+        if let Some((_, seq)) = self.tab_enter.filter(|t| t.0 == id) {
+            // win11-tab-open: 210 ms fluent-out, grow from 0 and rise 7 px.
+            let ease = anim::fluent_out();
+            return el
+                .overflow_hidden()
+                .with_animation(("tab-open", seq as usize), Animation::new(Duration::from_millis(210)), move |el, t| {
+                    let k = ease(t);
+                    el.opacity(k).max_w(px(theme::TAB_W * k)).min_w(px(theme::TAB_MIN_W * k)).pl(px(11. * k)).pr(px(8. * k)).mb(px(-7. * (1. - k)))
+                })
+                .into_any_element();
+        }
+        el.into_any_element()
+    }
+
+    pub(super) fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs: Vec<AnyElement> = (0..self.tabs.len()).map(|i| self.render_tab(i, cx)).collect();
+        let maximized = window.is_maximized();
+        div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .h(px(theme::TITLEBAR_H))
+            .pl(px(8.))
+            .bg(theme::titlebar_bg())
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(2.))
+                    .h_full()
+                    .min_w_0()
+                    .px(px(theme::FLARE))
+                    .ml(px(-theme::FLARE))
+                    .overflow_hidden()
+                    .children(tabs)
+                    .child(
+                        div()
+                            .id("new-tab")
+                            .cursor_pointer()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .w(px(32.))
+                            .h(px(28.))
+                            .mb(px(2.))
+                            .ml(px(7.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(theme::subtle_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| this.new_tab(super::start_page(), cx)))
+                            .child(svg().path(assets::TAB_ADD).size(px(12.)).text_color(theme::chrome_text())),
+                    ),
+            )
+            .child(div().flex_1().h_full().min_w(px(32.)).window_control_area(WindowControlArea::Drag))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .self_start()
+                    .h(px(32.))
+                    .child(window_button("win-min", assets::WIN_MIN, WindowControlArea::Min, false))
+                    .child(window_button("win-max", if maximized { assets::WIN_RESTORE } else { assets::WIN_MAX }, WindowControlArea::Max, false))
+                    .child(window_button("win-close", assets::WIN_CLOSE, WindowControlArea::Close, true)),
+            )
+    }
+}

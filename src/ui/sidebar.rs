@@ -1,0 +1,452 @@
+use std::f32::consts::FRAC_PI_2;
+use std::time::Duration;
+
+use gpui::{
+    div, img, prelude::*, Animation, AnimationExt, ExternalPaths, Window, px, svg, AnyElement, Context, CursorStyle, MouseButton, MouseDownEvent, SharedString,
+};
+
+use super::theme;
+use super::assets;
+use super::explorer::Explorer;
+use super::icons::small_icon;
+use super::places::{Places, GALLERY, HOME, RECYCLE_BIN, THIS_PC};
+
+const LIBRARIES: &str = "::libraries";
+const LIBRARIES_ICON: &str = "__libraries";
+
+pub struct NavRow {
+    label: String,
+    path: String,
+    icon: String,
+    depth: usize,
+    expandable: bool,
+    pinned: bool,
+    parent: String,
+}
+
+pub enum NavItem {
+    Row(NavRow),
+    Divider,
+}
+
+impl Explorer {
+    fn icon_for(&self, path: &str) -> String {
+        let normalized = self.places.normalize(path);
+        match normalized.as_str() {
+            RECYCLE_BIN => "__recycle".to_string(),
+            THIS_PC | HOME | GALLERY => self.places.icon_key(&normalized),
+            _ => self.places.icon_key(&normalized),
+        }
+    }
+
+    fn tree_children(&mut self, parent: &str) -> Vec<(String, String)> {
+        if let Some(kids) = self.tree.get(parent) {
+            return kids.clone();
+        }
+        let kids: Vec<(String, String)> = crate::win32::fs::list_subdirectories(parent, self.show_hidden)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.name, d.path))
+            .collect();
+        self.tree.insert(parent.to_string(), kids.clone());
+        kids
+    }
+
+    fn push_tree(&mut self, items: &mut Vec<NavItem>, parent: &str, depth: usize) {
+        for (name, path) in self.tree_children(parent) {
+            let expanded = self.expanded.contains(&path);
+            items.push(NavItem::Row(NavRow { label: name, icon: path.clone(), path: path.clone(), depth, expandable: true, pinned: false, parent: parent.to_string() }));
+            if expanded {
+                self.push_tree(items, &path, depth + 1);
+            }
+        }
+    }
+
+    fn nav_items(&mut self) -> Vec<NavItem> {
+        let mut items = vec![
+            NavItem::Row(NavRow { label: HOME.into(), path: HOME.into(), icon: "__home".into(), depth: 0, expandable: false, pinned: false, parent: String::new() }),
+            NavItem::Row(NavRow { label: GALLERY.into(), path: GALLERY.into(), icon: "__gallery".into(), depth: 0, expandable: false, pinned: false, parent: String::new() }),
+            NavItem::Divider,
+        ];
+        for (label, path) in self.places.quick_access.clone() {
+            let icon = self.icon_for(&path);
+            items.push(NavItem::Row(NavRow { label, path: self.places.normalize(&path), icon, depth: 0, expandable: false, pinned: true, parent: String::new() }));
+        }
+        items.push(NavItem::Divider);
+        self.expand_to_current();
+        if self.nav_show_all {
+            // "Show all folders": everything hangs off a Desktop root, like File Explorer.
+            let desktop = self.places.known.desktop.clone();
+            let home = self.places.known.home.clone();
+            items.push(NavItem::Row(NavRow { label: "Desktop".into(), path: desktop.clone(), icon: "__desktop".into(), depth: 0, expandable: true, pinned: false, parent: String::new() }));
+            if self.expanded.contains(&desktop) {
+                if !home.is_empty() {
+                    let label = home.rsplit('\\').next().unwrap_or(&home).to_string();
+                    items.push(NavItem::Row(NavRow { label, path: home.clone(), icon: home.clone(), depth: 1, expandable: true, pinned: false, parent: desktop.clone() }));
+                    if self.expanded.contains(&home) {
+                        self.push_tree(&mut items, &home, 2);
+                    }
+                }
+                self.push_this_pc(&mut items, 1, &desktop);
+                if self.nav_show_libraries {
+                    self.push_libraries(&mut items, 1, &desktop);
+                }
+                items.push(NavItem::Row(NavRow { label: RECYCLE_BIN.into(), path: RECYCLE_BIN.into(), icon: "__recycle".into(), depth: 1, expandable: false, pinned: false, parent: desktop.clone() }));
+                self.push_tree(&mut items, &desktop, 1);
+            }
+            return items;
+        }
+        self.push_this_pc(&mut items, 0, "");
+        let pc_open = self.expanded.contains(THIS_PC);
+        let drives: Vec<(String, String, bool)> = self.places.drives.iter().map(|d| (d.name.clone(), d.path.clone(), d.system)).collect();
+        for (name, path, system) in &drives {
+            if !system {
+                items.push(NavItem::Row(NavRow { label: name.clone(), path: path.clone(), icon: path.clone(), depth: 0, expandable: true, pinned: false, parent: String::new() }));
+                if self.expanded.contains(path) && !pc_open {
+                    self.push_tree(&mut items, path, 1);
+                }
+            }
+        }
+        if self.nav_show_libraries {
+            self.push_libraries(&mut items, 0, "");
+        }
+        items
+    }
+
+    fn push_this_pc(&mut self, items: &mut Vec<NavItem>, depth: usize, parent: &str) {
+        items.push(NavItem::Row(NavRow { label: THIS_PC.into(), path: THIS_PC.into(), icon: "__thispc".into(), depth, expandable: true, pinned: false, parent: parent.to_string() }));
+        if !self.expanded.contains(THIS_PC) {
+            return;
+        }
+        let drives: Vec<(String, String)> = self.places.drives.iter().map(|d| (d.name.clone(), d.path.clone())).collect();
+        for (name, path) in drives {
+            items.push(NavItem::Row(NavRow { label: name, path: path.clone(), icon: path.clone(), depth: depth + 1, expandable: true, pinned: false, parent: THIS_PC.to_string() }));
+            if self.expanded.contains(&path) {
+                self.push_tree(items, &path, depth + 2);
+            }
+        }
+    }
+
+    /// Libraries from `%APPDATA%\Microsoft\Windows\Libraries`, each opening its main folder.
+    fn library_items(&mut self) -> Vec<(String, String)> {
+        if let Some(found) = self.tree.get(LIBRARIES) {
+            return found.clone();
+        }
+        let k = &self.places.known;
+        let mut out = Vec::new();
+        let dir = std::env::var("APPDATA").map(|a| std::path::PathBuf::from(a).join("Microsoft\\Windows\\Libraries")).ok();
+        let mut names: Vec<String> = dir
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".library-ms").map(str::to_string)).collect())
+            .unwrap_or_default();
+        names.sort_by_key(|n| n.to_lowercase());
+        for name in names {
+            let path = match name.as_str() {
+                "Documents" => k.documents.clone(),
+                "Music" => k.music.clone(),
+                "Pictures" => k.pictures.clone(),
+                "Videos" => k.videos.clone(),
+                "Camera Roll" | "Saved Pictures" => format!("{}\\{}", k.pictures, name),
+                _ => String::new(),
+            };
+            if !path.is_empty() && std::path::Path::new(&path).is_dir() {
+                out.push((name, path));
+            }
+        }
+        self.tree.insert(LIBRARIES.to_string(), out.clone());
+        out
+    }
+
+    fn push_libraries(&mut self, items: &mut Vec<NavItem>, depth: usize, parent: &str) {
+        items.push(NavItem::Row(NavRow { label: "Libraries".into(), path: LIBRARIES.into(), icon: LIBRARIES_ICON.into(), depth, expandable: true, pinned: false, parent: parent.to_string() }));
+        if !self.expanded.contains(LIBRARIES) {
+            return;
+        }
+        for (name, path) in self.library_items() {
+            let icon = self.icon_for(&path);
+            items.push(NavItem::Row(NavRow { label: name, path: path.clone(), icon, depth: depth + 1, expandable: true, pinned: false, parent: LIBRARIES.to_string() }));
+            if self.expanded.contains(&path) {
+                self.push_tree(items, &path, depth + 2);
+            }
+        }
+    }
+
+    /// "Expand to current folder": open every tree node above the current folder, once per location.
+    fn expand_to_current(&mut self) {
+        let cur = self.tab().path.clone();
+        if !self.nav_expand_current || self.nav_expanded_for == cur {
+            return;
+        }
+        self.nav_expanded_for = cur.clone();
+        if !Places::is_real(&cur) {
+            return;
+        }
+        self.nav_reveal = true;
+        let mut chain = Vec::new();
+        let mut p = cur.trim_end_matches('\\').to_string();
+        while let Some(i) = p.rfind('\\') {
+            p.truncate(i);
+            chain.push(if p.len() == 2 { format!("{p}\\") } else { p.clone() });
+            if p.len() <= 2 {
+                break;
+            }
+        }
+        let under = |base: &str| !base.is_empty() && cur.to_lowercase().starts_with(&format!("{}\\", base.to_lowercase()));
+        let known = self.places.known.clone();
+        if self.nav_show_all {
+            self.expanded.insert(known.desktop.clone());
+            let base = if under(&known.desktop) {
+                known.desktop.clone()
+            } else if under(&known.home) {
+                self.expanded.insert(known.home.clone());
+                known.home.clone()
+            } else {
+                self.expanded.insert(THIS_PC.to_string());
+                String::new()
+            };
+            for c in chain {
+                if base.is_empty() || c.to_lowercase().starts_with(&base.to_lowercase()) {
+                    self.expanded.insert(c);
+                }
+            }
+            return;
+        }
+        let root = chain.last().cloned().unwrap_or_else(|| cur.clone());
+        if self.places.drives.iter().any(|d| d.system && d.path.eq_ignore_ascii_case(&root)) {
+            self.expanded.insert(THIS_PC.to_string());
+        }
+        self.expanded.extend(chain);
+    }
+
+    fn sidebar_background_menu(&mut self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let items = vec![
+            super::menu::item("Show libraries", |this, _, cx| {
+                this.nav_show_libraries = !this.nav_show_libraries;
+                cx.notify();
+            })
+            .check(self.nav_show_libraries)
+            .entry(),
+            super::menu::item("Show all folders", |this, _, cx| {
+                this.nav_show_all = !this.nav_show_all;
+                this.nav_expanded_for.clear();
+                cx.notify();
+            })
+            .check(self.nav_show_all)
+            .entry(),
+            super::menu::item("Expand to current folder", |this, _, cx| {
+                this.nav_expand_current = !this.nav_expand_current;
+                this.nav_expanded_for.clear();
+                cx.notify();
+            })
+            .check(self.nav_expand_current)
+            .entry(),
+        ];
+        self.open_menu(super::menu::MenuStyle::Classic, items, position, None, cx);
+    }
+
+    fn toggle_tree(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&path) {
+            self.expanded.insert(path.clone());
+            // `tree-enter`: the new children fade in from 6 px above, 10 ms apart.
+            self.tree_seq += 1;
+            let seq = self.tree_seq;
+            self.tree_anim = Some((path, seq));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.tree_anim.as_ref().is_some_and(|t| t.1 == seq) {
+                        this.tree_anim = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn render_nav_row(&mut self, index: usize, row: NavRow, current: &str, cx: &mut Context<Self>) -> AnyElement {
+        let active = current.eq_ignore_ascii_case(&row.path);
+        let expanded = self.expanded.contains(&row.path);
+        let icon = small_icon(cx, &row.icon, true);
+        let pin = if row.pinned { small_icon(cx, "__pin", false) } else { None };
+        let path = row.path.clone();
+        let middle_path = row.path.clone();
+        let toggle_path = row.path.clone();
+        let label: SharedString = row.label.into();
+        let mut chevron = div()
+            .id(("nav-chevron", index))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(14.))
+            .rounded(px(3.));
+        if row.expandable {
+            let (from, to) = if expanded { (0., FRAC_PI_2) } else { (FRAC_PI_2, 0.) };
+            let key = format!("nav:{}", row.path);
+            let toggled = self.chevron_anim(&key);
+            chevron = chevron
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::ca(0xffffff14)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggled_chevron(format!("nav:{}", toggle_path));
+                    this.toggle_tree(toggle_path.clone(), cx);
+                }))
+                .child(super::anim::turn(
+                    svg().path(assets::TREE_CHEVRON).size(px(9.)).text_color(theme::c(0xa0a0a0)),
+                    SharedString::from(format!("{key}-{}", toggled.unwrap_or(0))),
+                    toggled.is_some(),
+                    from,
+                    to,
+                    180,
+                ));
+        }
+        let mut el = div()
+            .id(("nav", index))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(24.))
+            .pl(px(8. + row.depth as f32 * 14.))
+            .pr(px(8.))
+            .text_color(theme::c(0xffffff))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if path == LIBRARIES {
+                    this.toggle_tree(path.clone(), cx);
+                } else {
+                    this.navigate(path.clone(), cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                let active = this.active;
+                this.new_tab(middle_path.clone(), cx);
+                this.active = active;
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener({
+                let path = row.path.clone();
+                let pinned = row.pinned;
+                move |this, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.sidebar_menu(path.clone(), pinned, e, window, cx);
+                }
+            }));
+        if Places::is_real(&row.path) || row.path == RECYCLE_BIN {
+            let dest = row.path.clone();
+            let (bg, border) = self.drop_target_style();
+            el = el.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(bg).border_1().border_color(border)).on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                this.drop_paths(paths, dest.clone(), cx);
+            }));
+        }
+        el = if active { el.bg(theme::c(0x525252)) } else { el.bg(theme::c(0x191919)).hover(|s| s.bg(theme::c(0x2d2d2d))) };
+        el.child(chevron)
+            .child(match icon {
+                Some(image) => img(image).size(px(16.)).flex_none().into_any_element(),
+                None => div().size(px(16.)).flex_none().into_any_element(),
+            })
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).child(label))
+            .when_some(pin, |el, pin| el.child(img(pin).size(px(16.)).flex_none()))
+            .into_any_element()
+    }
+
+    pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.tab().path.clone();
+        let items = self.nav_items();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut tree_rank = 0usize;
+        for (i, item) in items.into_iter().enumerate() {
+            match item {
+                NavItem::Divider => rows.push(div().h(px(1.)).mx(px(10.)).my(px(10.)).bg(theme::c(0x2b2b2b)).into_any_element()),
+                NavItem::Row(row) => {
+                    if self.nav_reveal && current.eq_ignore_ascii_case(&row.path) {
+                        self.nav_reveal = false;
+                        self.nav_scroll.scroll_to_item(rows.len());
+                    }
+                    let anim = self.tree_anim.clone().filter(|(p, _)| *p == row.parent);
+                    let el = self.render_nav_row(i, row, &current, cx);
+                    rows.push(match anim {
+                        Some((_, seq)) => {
+                            let stagger = tree_rank;
+                            tree_rank += 1;
+                            let delay = stagger.min(12) as f32 * 10.0;
+                            let ease = super::anim::fluent_out();
+                            div()
+                                .relative()
+                                .child(el)
+                                .with_animation(SharedString::from(format!("tree-{seq}-{i}")), Animation::new(Duration::from_millis(175 + delay as u64)), move |el, t| {
+                                    let local = ((t * (175.0 + delay) - delay) / 175.0).clamp(0.0, 1.0);
+                                    let e = ease(local);
+                                    el.opacity(e).top(px(-6.0 * (1.0 - e)))
+                                })
+                                .into_any_element()
+                        }
+                        None => el,
+                    });
+                }
+            }
+        }
+        div()
+            .flex()
+            .flex_none()
+            .child(
+                div()
+                    .id("sidebar")
+                    .flex()
+                    .flex_col()
+                    .w(px(self.sidebar_w))
+                    .h_full()
+                    .pt(px(8.))
+                    .pb(px(12.))
+                    .bg(theme::c(0x191919))
+                    .border_r_1()
+                    .border_color(theme::c(0x2b2b2b))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.nav_scroll)
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.sidebar_background_menu(e.position, cx);
+                    }))
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .id("splitter")
+                    .w(px(3.))
+                    .h_full()
+                    .ml(px(-2.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|s| s.bg(theme::ca(0x60cdff61)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.splitter_drag = Some((f32::from(e.position.x), this.sidebar_w));
+                    })),
+            )
+    }
+}
+
+impl Explorer {
+    fn sidebar_menu(&mut self, path: String, pinned: bool, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if path == LIBRARIES {
+            let target = "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}".to_string();
+            self.native_menu(vec![target], path, e.modifiers.shift, false, false, window, cx);
+            return;
+        }
+        if path == HOME || path == GALLERY {
+            let (p1, p2) = (path.clone(), path.clone());
+            let items = vec![
+                super::menu::item("Open in new tab", move |this, _, cx| this.new_tab(p1.clone(), cx)).entry(),
+                super::menu::item("Open in new window", move |_, _, cx| super::open_window(cx, p2.clone())).entry(),
+            ];
+            self.open_menu(super::menu::MenuStyle::Classic, items, e.position, None, cx);
+            return;
+        }
+        let target = if path == THIS_PC { "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string() } else if path == RECYCLE_BIN { "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string() } else { path.clone() };
+        self.native_menu(vec![target], path, e.modifiers.shift, pinned, false, window, cx);
+    }
+}
