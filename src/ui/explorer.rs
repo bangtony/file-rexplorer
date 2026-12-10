@@ -323,7 +323,7 @@ impl Explorer {
         } else {
             None
         };
-        let sidebar_w = super::prefs::raw("sidebarWidth").and_then(|v| v.parse::<f32>().ok()).unwrap_or(186.0).clamp(135.0, 420.0);
+        let sidebar_w = super::prefs::raw("sidebarWidth").and_then(|v| v.parse::<f32>().ok()).unwrap_or(167.0).clamp(135.0, 420.0);
         let mut explorer = Explorer {
             tabs: vec![TabState::new(0, path)],
             active: 0,

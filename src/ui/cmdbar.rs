@@ -37,8 +37,30 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let menu_open = self.menu.as_ref().and_then(|m| m.anchor.as_deref()) == Some(id);
-        let base: Hsla = theme::c(if enabled { 0xf3f3f3 } else { 0x707070 }).into();
-        let accent: Hsla = if enabled { self.accent_light.into() } else { let mut c: Hsla = self.accent_light.into(); c.a *= 0.48; c };
+        // Windows 11 File Explorer command bar: fixed Fluent icon colours (not the system accent),
+        // 12 px labels, disabled = 35 % opacity.
+        let light = theme::is_light();
+        let base: Hsla = gpui::rgb(match (light, enabled) {
+            (false, true) => 0xe0dfdf,
+            (false, false) => 0x5f5f5f,
+            (true, true) => 0x1f1f1f,
+            (true, false) => 0xb6b6b6,
+        })
+        .into();
+        let label_color: Hsla = gpui::rgb(match (light, enabled) {
+            (false, true) => 0xffffff,
+            (false, false) => 0x696969,
+            (true, true) => 0x1a1a1a,
+            (true, false) => 0xb2b2b2,
+        })
+        .into();
+        let accent: Hsla = gpui::rgb(match (light, enabled) {
+            (false, true) => 0x4cc2ff,
+            (false, false) => 0x2b5469,
+            (true, true) => 0x005fb8,
+            (true, false) => 0xa6c6ea,
+        })
+        .into();
         let mut el = div()
             .id(id)
             .relative()
@@ -46,21 +68,23 @@ impl Explorer {
             .flex_none()
             .items_center()
             .justify_center()
-            .gap(px(8.))
+            .gap(px(9.))
             .h(px(36.))
-            .min_w(px(44.))
-            .px(px(10.))
             .rounded(px(4.))
-            .text_size(px(13.5))
-            .text_color(base)
+            .text_size(px(12.))
+            .text_color(label_color)
             .child(tracker(&self.bounds, id))
             .child(icon.render(icon_size, base, accent));
+        // Icons drawn in a 20 px box carry ~2 px of inner margin: take it off the padding and gap
+        // so glyph-to-edge and glyph-to-label distances match File Explorer (10 / 9 px).
+        let inset = ((icon_size - 17.) / 2.).max(0.);
+        el = if label.is_some() { el.pl(px(10. - inset)).pr(px(9.)).gap(px(8. - inset)) } else { el.w(px(40.)) };
         if let Some(label) = label {
-            el = el.child(div().whitespace_nowrap().child(label));
+            el = el.child(div().relative().top(px(1.)).whitespace_nowrap().child(label));
         }
         if chevron {
             let chev: Hsla = { let mut c = base; c.a *= 0.78; c };
-            el = el.child(div().ml(px(-2.)).child(ic::CMD_CHEVRON.render(9., chev, chev)));
+            el = el.child(div().ml(px(inset - 3.)).child(ic::CMD_CHEVRON.render(9., chev, chev)));
         }
         if enabled {
             el = el
@@ -75,7 +99,8 @@ impl Explorer {
     }
 
     fn sep() -> AnyElement {
-        div().w(px(1.)).h(px(28.)).mx(px(8.)).bg(theme::c(0x2b2b2b)).flex_none().into_any_element()
+        // 6 px each side with the 8 px button spacing (native: …|6|sep|6|…).
+        div().w(px(1.)).h(px(28.)).mx(px(-2.)).bg(theme::c(0x2b2b2b)).flex_none().into_any_element()
     }
 
     pub(super) fn render_command_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -89,20 +114,21 @@ impl Explorer {
         let view = tab.view;
         let bin_empty = tab.entries.is_empty();
         let details_open = self.pane == Some(PaneMode::Details);
+        let view_ic: &'static Icon = view_icon(if matches!(path.as_str(), HOME | THIS_PC) && self.tab().search.is_none() { if view == ViewMode::Content { ViewMode::Content } else { ViewMode::Tiles } } else { view });
         let left = vec![
-            self.cmd_button("cmd-new", &ic::CMD_NEW, 18., Some("New"), true, real, false, |this, _, cx| this.open_new_menu(cx), cx),
+            self.cmd_button("cmd-new", &ic::CMD_NEW, 16., Some("New"), true, real, false, |this, _, cx| this.open_new_menu(cx), cx),
             Self::sep(),
-            self.cmd_button("cmd-cut", &ic::CMD_CUT, 20., None, false, can_modify, false, |this, _, cx| this.copy_or_cut(true, cx), cx),
-            self.cmd_button("cmd-copy", &ic::CMD_COPY, 20., None, false, can_modify, false, |this, _, cx| this.copy_or_cut(false, cx), cx),
-            self.cmd_button("cmd-paste", &ic::CMD_PASTE, 20., None, false, real && self.clipboard_has_files, false, |this, _, cx| this.paste(cx), cx),
-            self.cmd_button("cmd-rename", &ic::CMD_RENAME, 20., None, false, single && can_modify, false, |this, window, cx| this.start_rename(window, cx), cx),
-            self.cmd_button("cmd-copy-path", &ic::CMD_COPY_PATH, 20., None, false, has_sel, false, |this, _, cx| this.copy_path(cx), cx),
-            self.cmd_button("cmd-delete", &ic::CMD_DELETE, 20., None, false, can_modify || (in_bin && has_sel), false, |this, _, cx| this.delete_selection(false, cx), cx),
+            self.cmd_button("cmd-cut", &ic::CMD_CUT, 16., None, false, can_modify, false, |this, _, cx| this.copy_or_cut(true, cx), cx),
+            self.cmd_button("cmd-copy", &ic::CMD_COPY, 16., None, false, can_modify, false, |this, _, cx| this.copy_or_cut(false, cx), cx),
+            self.cmd_button("cmd-paste", &ic::CMD_PASTE, 16., None, false, real && self.clipboard_has_files, false, |this, _, cx| this.paste(cx), cx),
+            self.cmd_button("cmd-rename", &ic::CMD_RENAME, 16., None, false, single && can_modify, false, |this, window, cx| this.start_rename(window, cx), cx),
+            self.cmd_button("cmd-copy-path", &ic::CMD_COPY_PATH, 16., None, false, has_sel, false, |this, _, cx| this.copy_path(cx), cx),
+            self.cmd_button("cmd-delete", &ic::CMD_DELETE, 16., None, false, can_modify || (in_bin && has_sel), false, |this, _, cx| this.delete_selection(false, cx), cx),
             Self::sep(),
-            self.cmd_button("cmd-sort", &ic::CMD_SORT, 20., Some("Sort"), true, path != HOME, false, |this, _, cx| this.open_sort_menu(cx), cx),
-            self.cmd_button("cmd-view", view_icon(if matches!(path.as_str(), HOME | THIS_PC) && self.tab().search.is_none() { if view == ViewMode::Content { ViewMode::Content } else { ViewMode::Tiles } } else { view }), 20., Some("View"), true, true, false, |this, _, cx| this.open_view_menu(cx), cx),
+            self.cmd_button("cmd-sort", &ic::CMD_SORT, 16., Some("Sort"), true, path != HOME, false, |this, _, cx| this.open_sort_menu(cx), cx),
+            self.cmd_button("cmd-view", view_ic, if view_ic.name == "view_btn_tiles" { 16. } else { 20. }, Some("View"), true, true, false, |this, _, cx| this.open_view_menu(cx), cx),
         ];
-        let mut group = div().flex().items_center().gap(px(4.)).children(left);
+        let mut group = div().flex().items_center().gap(px(8.)).children(left);
         if path != THIS_PC {
             group = group.child(self.cmd_button("cmd-filter", &ic::CMD_FILTER, 20., Some("Filter"), true, true, false, |this, _, cx| this.open_filter_menu(cx), cx));
         }
@@ -115,19 +141,21 @@ impl Explorer {
                 .child(self.cmd_button("cmd-empty-bin", &ic::CMD_EMPTY_BIN, 20., wide.then_some("Empty Recycle Bin"), false, !empty, false, |this, _, cx| this.empty_bin(cx), cx))
                 .child(self.cmd_button("cmd-restore", &ic::CMD_RESTORE, 20., wide.then_some(restore_label), false, !empty, false, |this, _, cx| this.restore_from_bin(cx), cx));
         }
-        group = group.child(Self::sep()).child(self.cmd_button("cmd-more", &ic::CMD_MORE, 16., None, false, true, false, |this, _, cx| this.open_more_menu(cx), cx));
+        group = group.child(Self::sep()).child(div().ml(px(-2.)).child(self.cmd_button("cmd-more", &ic::CMD_MORE, 16., None, false, true, false, |this, _, cx| this.open_more_menu(cx), cx)));
         div()
+            .font_family(theme::FONT_WINUI)
             .flex()
             .flex_none()
             .items_center()
             .justify_between()
-            .h(px(54.))
-            .px(px(14.))
+            .h(px(55.))
+            .pl(px(11.))
+            .pr(px(16.))
             .bg(theme::c(0x191919))
             .border_b_1()
-            .border_color(theme::c(0x2b2b2b))
+            .border_color(theme::c(0x3a3a3a))
             .child(group)
-            .child(self.cmd_button("cmd-details", &ic::CMD_DETAILS, 20., Some("Details"), false, true, details_open, |this, _, cx| this.toggle_pane(PaneMode::Details, cx), cx))
+            .child(self.cmd_button("cmd-details", &ic::CMD_DETAILS, 16., Some("Details"), false, true, details_open, |this, _, cx| this.toggle_pane(PaneMode::Details, cx), cx))
     }
 
     pub(super) fn toggle_pane(&mut self, mode: PaneMode, cx: &mut Context<Self>) {

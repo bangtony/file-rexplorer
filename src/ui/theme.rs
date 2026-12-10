@@ -3,6 +3,8 @@ use std::cell::Cell;
 use gpui::{rgb, rgba, Rgba};
 
 pub const FONT: &str = "Segoe UI";
+/// Explorer's WinUI parts (tabs, address, search, command bar) use Segoe UI Variable.
+pub const FONT_WINUI: &str = "Segoe UI Variable Text";
 
 thread_local! {
     static LIGHT: Cell<bool> = const { Cell::new(false) };
@@ -149,7 +151,7 @@ pub fn close_hover() -> Rgba {
 }
 
 pub const TITLEBAR_H: f32 = 40.0;
-pub const TAB_H: f32 = 31.0;
+pub const TAB_H: f32 = 32.0;
 pub const TAB_W: f32 = 240.0;
 pub const TAB_MIN_W: f32 = 120.0;
 pub const FLARE: f32 = 7.0;

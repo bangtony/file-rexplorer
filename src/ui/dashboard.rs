@@ -34,6 +34,19 @@ fn chevron(collapsed: bool, color: u32, key: &str, toggled: Option<u64>) -> impl
     ))
 }
 
+/// The 7×5 chevron of the This PC section header (File Explorer size).
+fn small_chevron(collapsed: bool, color: u32, key: &str, toggled: Option<u64>) -> impl IntoElement {
+    let (from, to) = if collapsed { (0., -FRAC_PI_2) } else { (-FRAC_PI_2, 0.) };
+    div().flex().flex_none().items_center().justify_center().w(px(8.)).h(px(8.)).child(anim::turn(
+        svg().path(assets::GROUP_CHEVRON).w(px(8.)).h(px(5.)).text_color(theme::c(color)),
+        SharedString::from(format!("{key}-{}", toggled.unwrap_or(0))),
+        toggled.is_some(),
+        from,
+        to,
+        180,
+    ))
+}
+
 impl Explorer {
     pub(super) fn render_dashboard(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let home = self.tab().path == HOME;
@@ -69,11 +82,11 @@ impl Explorer {
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .mt(px(4.))
-            .mb(px(8.))
-            .pl(px(2.))
-            .text_size(px(16.))
+            .gap(px(7.))
+            .mt(px(3.))
+            .mb(px(1.))
+            .ml(px(-4.))
+            .text_size(px(15.))
             .line_height(px(22.))
             .text_color(theme::c(0xffffff))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -82,7 +95,7 @@ impl Explorer {
                 this.drives_collapsed = !this.drives_collapsed;
                 cx.notify();
             }))
-            .child(div().mt(px(2.)).child(chevron(collapsed, 0xa1a1a1, "dash-drives", self.chevron_anim("dash:drives"))))
+            .child(div().mt(px(2.)).child(small_chevron(collapsed, 0xa1a1a1, "dash-drives", self.chevron_anim("dash:drives"))))
             .child("Devices and drives");
         let mut root = div().flex().flex_col().child(header);
         if collapsed {
@@ -114,7 +127,7 @@ impl Explorer {
                 .id(("drive", ix))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(4.))
                 .w(px(252.))
                 .h(px(60.))
                 .px(px(6.))
@@ -132,16 +145,16 @@ impl Explorer {
                     div()
                         .flex()
                         .flex_col()
-                        .w(px(188.))
+                        .w(px(189.))
                         .flex_none()
                         .min_w_0()
-                        .child(div().text_size(px(12.)).line_height(px(15.)).text_color(theme::c(0xffffff)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(d.name.clone()))
-                        .child(div().w(px(188.)).h(px(13.)).my(px(3.)).bg(theme::c(0xe6e6e6)).border_1().border_color(theme::c(0xbcbcbc)).overflow_hidden().child(fill))
-                        .child(div().text_size(px(12.)).line_height(px(15.)).text_color(theme::c(0xdedede)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(sub)),
+                        .child(div().relative().left(px(1.)).top(px(-1.)).text_size(px(12.)).line_height(px(15.)).text_color(theme::c(0xffffff)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(d.name.clone()))
+                        .child(div().w(px(189.)).h(px(13.)).mt(px(1.)).mb(px(2.)).bg(theme::c(0xe6e6e6)).border_1().border_color(theme::c(0xbcbcbc)).overflow_hidden().child(fill))
+                        .child(div().relative().left(px(1.)).top(px(-1.)).text_size(px(12.)).line_height(px(15.)).text_color(theme::c(0xdedede)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(sub)),
                 );
             cards.push(card_anim(card, SharedString::from(format!("drive-in-{seq}-{ix}")), anim, ix, 8));
         }
-        root = root.child(div().flex().flex_wrap().gap_y(px(4.)).gap_x(px(2.)).pl(px(14.)).mb(px(18.)).children(cards));
+        root = root.child(div().flex().flex_wrap().gap_y(px(4.)).gap_x(px(2.)).pl(px(1.)).mb(px(18.)).children(cards));
         root.into_any_element()
     }
 

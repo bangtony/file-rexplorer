@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui::{Animation, AnimationExt};
 use gpui::{
-    div, img, list, ExternalPaths, point, prelude::*, px, svg, AnyElement, Context, CursorStyle, MouseButton, MouseDownEvent,
+    deferred, div, img, list, ExternalPaths, point, prelude::*, px, svg, AnyElement, Context, CursorStyle, MouseButton, MouseDownEvent,
     ObjectFit, SharedString, Window,
 };
 
@@ -659,7 +659,17 @@ impl Explorer {
                 .when(checkbox, |el| el.child(div().absolute().top(px(6.)).left(px(6.)).child(self.checkbox(selected))))
                 .child(self.card_visual(&e, view, cx))
                 .child(match self.is_renaming(&e.path).then(|| self.render_rename_box(true)).flatten() {
-                    Some(b) => b,
+                    // Keep the card's size; the box is drawn on top and may grow over the next row.
+                    Some(b) => div()
+                        .relative()
+                        .w_full()
+                        .child(div().w_full().text_center().text_size(px(12.)).line_height(gpui::relative(1.3)).line_clamp(2).overflow_hidden().text_color(theme::ca(0x00000000)).child(name))
+                        .child(deferred(
+                            // Spans the card's full outer width right under the icon; the selected card
+                            // shows 1 px below it, as in File Explorer.
+                            div().absolute().top(px(-4.)).left(px(-7.)).right(px(-7.)).pb(px(1.)).rounded_b(px(4.)).bg(theme::c(0x444444)).child(b),
+                        ).with_priority(1))
+                        .into_any_element(),
                     None => div().w_full().text_center().text_size(px(12.)).line_height(gpui::relative(1.3)).line_clamp(2).overflow_hidden().child(name).into_any_element(),
                 }),
             ViewMode::Tiles => {

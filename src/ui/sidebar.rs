@@ -299,7 +299,7 @@ impl Explorer {
                     this.toggle_tree(toggle_path.clone(), cx);
                 }))
                 .child(super::anim::turn(
-                    svg().path(assets::TREE_CHEVRON).size(px(9.)).text_color(theme::c(0xa0a0a0)),
+                    svg().path(assets::TREE_CHEVRON).size(px(9.)).text_color(theme::pick(0xd9d9d9, 0x5f5f5f)),
                     SharedString::from(format!("{key}-{}", toggled.unwrap_or(0))),
                     toggled.is_some(),
                     from,
@@ -312,10 +312,11 @@ impl Explorer {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.))
             .h(px(24.))
-            .pl(px(8. + row.depth as f32 * 14.))
-            .pr(px(8.))
+            .mx(px(2.))
+            .rounded(px(4.))
+            .pl(px(6. + row.depth as f32 * 14.))
+            .pr(px(0.))
             .text_color(theme::c(0xffffff))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -348,12 +349,13 @@ impl Explorer {
             }));
         }
         el = if active { el.bg(theme::c(0x525252)) } else { el.bg(theme::c(0x191919)).hover(|s| s.bg(theme::c(0x2d2d2d))) };
+        // Native nav pane: chevron, 6 px, 16 px icon, 5 px, label; pins sit at the right edge.
         el.child(chevron)
             .child(match icon {
-                Some(image) => img(image).size(px(16.)).flex_none().into_any_element(),
-                None => div().size(px(16.)).flex_none().into_any_element(),
+                Some(image) => img(image).size(px(16.)).flex_none().ml(px(4.)).into_any_element(),
+                None => div().size(px(16.)).flex_none().ml(px(4.)).into_any_element(),
             })
-            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).child(label))
+            .child(div().flex_1().min_w_0().ml(px(5.)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).child(label))
             .when_some(pin, |el, pin| el.child(img(pin).size(px(16.)).flex_none()))
             .into_any_element()
     }
@@ -365,7 +367,7 @@ impl Explorer {
         let mut tree_rank = 0usize;
         for (i, item) in items.into_iter().enumerate() {
             match item {
-                NavItem::Divider => rows.push(div().h(px(1.)).mx(px(10.)).my(px(10.)).bg(theme::c(0x2b2b2b)).into_any_element()),
+                NavItem::Divider => rows.push(div().h(px(1.)).ml(px(10.)).mr(px(9.)).mt(px(12.)).mb(px(11.)).bg(theme::pick(0x383838, 0xe5e5e5)).into_any_element()),
                 NavItem::Row(row) => {
                     if self.nav_reveal && current.eq_ignore_ascii_case(&row.path) {
                         self.nav_reveal = false;
@@ -394,9 +396,12 @@ impl Explorer {
                 }
             }
         }
+        let edge = self.sidebar_w;
         div()
+            .relative()
             .flex()
             .flex_none()
+            // File Explorer's soft pane edge: a darker column and two dim ones around the 1 px line.
             .child(
                 div()
                     .id("sidebar")
@@ -404,7 +409,7 @@ impl Explorer {
                     .flex_col()
                     .w(px(self.sidebar_w))
                     .h_full()
-                    .pt(px(8.))
+                    .pt(px(4.))
                     .pb(px(12.))
                     .bg(theme::c(0x191919))
                     .border_r_1()
@@ -430,6 +435,10 @@ impl Explorer {
                         this.splitter_drag = Some((f32::from(e.position.x), this.sidebar_w));
                     })),
             )
+            // File Explorer's soft pane edge (drawn over the pane): a darker column and two dim ones around the 1 px line.
+            .child(div().absolute().top_0().bottom_0().left(px(edge - 3.)).w(px(1.)).bg(theme::pick(0x131313, 0xf0f0f0)))
+            .child(div().absolute().top_0().bottom_0().left(px(edge - 2.)).w(px(1.)).bg(theme::pick(0x202020, 0xf5f5f5)))
+            .child(div().absolute().top_0().bottom_0().left(px(edge)).w(px(1.)).bg(theme::pick(0x202020, 0xf5f5f5)))
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "file-rexplorer"
-version = "0.1.1"
+version = "0.1.2"
 description = "File Rexplorer — native Windows 11 File Explorer written in Rust with GPUI"
 authors = ["File Rexplorer"]
 edition = "2021"
@@ -46,3 +46,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Local copy of GPUI's Windows backend: text is laid out and rasterized in
+# DirectWrite GDI Classic mode (whole-pixel advances, hinted glyphs), the same
+# way Windows Explorer's DirectUI draws it.
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }

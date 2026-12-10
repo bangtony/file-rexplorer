@@ -16,7 +16,7 @@ fn view_button(id: &'static str, icon: &'static str, active: bool) -> gpui::Stat
         .w(px(22.))
         .h(px(22.))
         .border_1()
-        .child(img(image).size(px(16.)));
+        .child(img(image).size(px(16.)).relative().top(px(-1.)));
     if active {
         // Native: #666 fill, #838383 1 px frame (dark); light grey pressed look in light mode.
         el.bg(theme::pick(0x666666, 0xd9d9d9)).border_color(theme::pick(0x838383, 0xa0a0a0))
@@ -29,14 +29,19 @@ impl Explorer {
     pub(super) fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab();
         let home = tab.path == super::places::HOME && tab.search.is_none();
-        let details = tab.view == ViewMode::Details;
+        // Like File Explorer, a button is highlighted only when it is the current view
+        // (This PC / Home use Tiles, so neither is).
+        let details = tab.view == ViewMode::Details && !matches!(tab.path.as_str(), super::places::THIS_PC | super::places::HOME);
+        let icons = tab.eff_view() == ViewMode::Large && !matches!(tab.path.as_str(), super::places::THIS_PC | super::places::HOME);
         let count = tab.entries.len() + if tab.path == super::places::HOME && tab.search.is_none() { self.favorites.len() } else { 0 };
         let mut left = div()
+            .relative()
+            .top(px(-1.))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(9.))
             .child(format!("{count} {}", if count == 1 { "item" } else { "items" }))
-            .child(div().w(px(1.)).h(px(11.)).bg(theme::c(0xa0a0a0)).flex_none());
+            .child(div().ml(px(1.)).w(px(1.)).h(px(11.)).bg(theme::pick(0xf7f7f7, 0x6e6e6e)).flex_none());
         if !tab.selected.is_empty() {
             let n = tab.selected.len();
             let mut bytes = 0u64;
@@ -55,9 +60,9 @@ impl Explorer {
             .flex_none()
             .items_center()
             .justify_between()
-            .h(px(24.))
+            .h(px(23.))
             .pl(px(14.))
-            .pr(px(8.))
+            .pr(px(4.))
             .bg(theme::c(0x1c1c1c))
             .text_size(px(12.))
             .text_color(theme::c(0xe8e8e8))
@@ -66,11 +71,11 @@ impl Explorer {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.))
-                    .mr(px(2.))
+                    .gap(px(0.))
+                    .self_start()
                     .when(!home, |el| {
                         el.child(view_button("quick-view-details", if theme::is_light() { assets::STATUS_DETAILS_LIGHT } else { assets::STATUS_DETAILS }, details).on_click(cx.listener(|this, _, _, cx| this.set_view(ViewMode::Details, cx))))
-                            .child(view_button("quick-view-icons", if theme::is_light() { assets::STATUS_ICONS_LIGHT } else { assets::STATUS_ICONS }, !details).on_click(cx.listener(|this, _, _, cx| this.set_view(ViewMode::Large, cx))))
+                            .child(view_button("quick-view-icons", if theme::is_light() { assets::STATUS_ICONS_LIGHT } else { assets::STATUS_ICONS }, icons).on_click(cx.listener(|this, _, _, cx| this.set_view(ViewMode::Large, cx))))
                     }),
             )
     }

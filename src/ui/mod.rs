@@ -159,6 +159,9 @@ pub fn run() {
     }
     gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         theme::set_light(theme::resolve(prefs::raw("theme").as_deref()));
+        // File Explorer's nav pane, file list and status bar (DirectUI) use ClearType like the system
+        // setting; GPUI's platform default follows it, so most text matches native sharpness.
+        cx.set_text_rendering_mode(gpui::TextRenderingMode::PlatformDefault);
         text_input::bind_keys(cx);
         explorer::bind_keys(cx);
         let (tx, mut rx) = unbounded::<Option<String>>();

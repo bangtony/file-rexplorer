@@ -44,6 +44,14 @@ pub struct TextInput {
     caret_on: bool,
     caret_epoch: u64,
     blinking: bool,
+    /// Wrap and center the text over several lines (File Explorer's rename box in icon views).
+    pub wrap: bool,
+    /// Horizontal scroll of a single-line input, so the caret always stays visible.
+    scroll_x: Pixels,
+    /// Byte offset where each painted line starts, its x offset (centering) and the line height.
+    line_starts: Vec<usize>,
+    line_offsets: Vec<Pixels>,
+    line_h: Pixels,
 }
 
 pub enum InputEvent {
@@ -92,6 +100,11 @@ impl TextInput {
             caret_on: true,
             caret_epoch: 0,
             blinking: false,
+            wrap: false,
+            scroll_x: Pixels::ZERO,
+            line_starts: vec![0],
+            line_offsets: vec![Pixels::ZERO],
+            line_h: px(16.),
         }
     }
 
@@ -329,7 +342,26 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        if !self.wrap {
+            return line.closest_index_for_x(position.x - bounds.left() + self.scroll_x);
+        }
+        let row = (((position.y - bounds.top()) / self.line_h).floor().max(0.) as usize).min(self.line_starts.len() - 1);
+        let start = self.line_starts[row];
+        let end = self.line_starts.get(row + 1).copied().unwrap_or(self.content.len());
+        let x = position.x - bounds.left() - self.line_offsets[row] + line.x_for_index(start);
+        let ix = line.closest_index_for_x(x).clamp(start, end);
+        // The end of a wrapped line is the start of the next one: keep the caret on this row.
+        if ix == end && row + 1 < self.line_starts.len() { self.previous_boundary(end).max(start) } else { ix }
+    }
+
+    /// Top-left of the caret position `index` inside the element (wrap-aware).
+    fn caret_point(&self, line: &ShapedLine, index: usize) -> Point<Pixels> {
+        if !self.wrap {
+            return point(line.x_for_index(index) - self.scroll_x, Pixels::ZERO);
+        }
+        let row = self.line_starts.iter().rposition(|s| *s <= index).unwrap_or(0);
+        let start = self.line_starts[row];
+        point(self.line_offsets[row] + line.x_for_index(index) - line.x_for_index(start), self.line_h * row as f32)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -537,15 +569,12 @@ impl EntityInputHandler for TextInput {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
+        let a = self.caret_point(last_layout, range.start);
+        let b = self.caret_point(last_layout, range.end);
+        let h = if self.wrap { self.line_h } else { bounds.size.height };
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(bounds.left() + a.x, bounds.top() + a.y),
+            point(bounds.left() + b.x.max(a.x), bounds.top() + a.y + h),
         ))
     }
 
@@ -567,13 +596,13 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let line_point = self.last_bounds?.localize(&point)?;
+        self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
 
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = self.index_for_mouse_position(point);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -585,7 +614,64 @@ struct TextElement {
 struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    selections: Vec<PaintQuad>,
+}
+
+/// Where each line starts when `line` is wrapped to `width`: breaks after spaces and hyphens
+/// (like a Win32 multi-line EDIT), otherwise inside the word.
+fn wrap_starts(line: &ShapedLine, text: &str, width: Pixels) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut start = 0usize;
+    let mut last_break: Option<usize> = None;
+    let mut prev = 0usize;
+    for (ix, g) in text.grapheme_indices(true) {
+        let end = ix + g.len();
+        if end > start && line.x_for_index(end) - line.x_for_index(start) > width && prev > start {
+            let at = last_break.filter(|b| *b > start).unwrap_or(prev);
+            starts.push(at);
+            start = at;
+            last_break = None;
+        }
+        if g == " " || g == "-" {
+            last_break = Some(end);
+        }
+        prev = end;
+    }
+    starts
+}
+
+fn shape(input: &TextInput, style: &gpui::TextStyle, window: &mut Window) -> (ShapedLine, Hsla) {
+    let (display_text, text_color) = if input.content.is_empty() {
+        (input.placeholder.clone(), input.placeholder_color)
+    } else {
+        (input.content.clone(), style.color)
+    };
+    let run = TextRun {
+        len: display_text.len(),
+        font: style.font(),
+        color: text_color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let runs = if let Some(marked_range) = input.marked_range.as_ref().filter(|_| !input.content.is_empty()) {
+        vec![
+            TextRun { len: marked_range.start, ..run.clone() },
+            TextRun {
+                len: marked_range.end - marked_range.start,
+                underline: Some(UnderlineStyle { color: Some(run.color), thickness: px(1.0), wavy: false }),
+                ..run.clone()
+            },
+            TextRun { len: display_text.len() - marked_range.end, ..run },
+        ]
+        .into_iter()
+        .filter(|run| run.len > 0)
+        .collect()
+    } else {
+        vec![run]
+    };
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    (window.text_system().shape_line(display_text, font_size, &runs, None), style.color)
 }
 
 impl Element for TextElement {
@@ -609,8 +695,23 @@ impl Element for TextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
-        (window.request_layout(style, [], cx), ())
+        let line_height = window.line_height();
+        if !self.input.read(cx).wrap {
+            style.size.height = line_height.into();
+            return (window.request_layout(style, [], cx), ());
+        }
+        let input = self.input.clone();
+        let text_style = window.text_style();
+        let id = window.request_measured_layout(style, move |known, available, window, cx| {
+            let width = known.width.unwrap_or(match available.width {
+                gpui::AvailableSpace::Definite(w) => w,
+                _ => px(10000.),
+            });
+            let (line, _) = shape(input.read(cx), &text_style, window);
+            let rows = wrap_starts(&line, &line.text, width).len();
+            size(width, line_height * rows as f32)
+        });
+        (id, ())
     }
 
     fn prepaint(
@@ -622,93 +723,74 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let line_h = window.line_height();
         let input = self.input.read(cx);
-        let content = input.content.clone();
+        let text_style = window.text_style();
+        let (line, caret_color) = shape(input, &text_style, window);
+        let wrap = input.wrap;
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
-        let style = window.text_style();
+        let text_len = line.text.len();
 
-        let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), input.placeholder_color)
+        // Line layout: centered wrapped rows, or one row scrolled so the caret stays visible.
+        let (starts, offsets, scroll) = if wrap {
+            let starts = wrap_starts(&line, &line.text, bounds.size.width);
+            let offsets = (0..starts.len())
+                .map(|i| {
+                    let end = starts.get(i + 1).copied().unwrap_or(text_len);
+                    let w = line.x_for_index(end) - line.x_for_index(starts[i]);
+                    ((bounds.size.width - w) / 2.).max(Pixels::ZERO).floor()
+                })
+                .collect::<Vec<_>>();
+            (starts, offsets, Pixels::ZERO)
         } else {
-            (content, style.color)
+            let avail = bounds.size.width - px(1.);
+            let caret_x = line.x_for_index(cursor);
+            let mut scroll = input.scroll_x;
+            if caret_x - scroll > avail {
+                scroll = caret_x - avail;
+            }
+            if caret_x < scroll {
+                scroll = caret_x;
+            }
+            let scroll = scroll.min((line.width() - avail).max(Pixels::ZERO)).max(Pixels::ZERO);
+            (vec![0], vec![Pixels::ZERO], scroll)
         };
+        self.input.update(cx, |input, _| {
+            input.line_starts = starts.clone();
+            input.line_offsets = offsets.clone();
+            input.line_h = line_h;
+            input.scroll_x = scroll;
+        });
+        let input = self.input.read(cx);
+        let row_h = if wrap { line_h } else { bounds.size.height };
 
-        let run = TextRun {
-            len: display_text.len(),
-            font: style.font(),
-            color: text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
-            vec![
-                TextRun {
-                    len: marked_range.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: marked_range.end - marked_range.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(run.color),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - marked_range.end,
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|run| run.len > 0)
-            .collect()
-        } else {
-            vec![run]
-        };
-
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window
-            .text_system()
-            .shape_line(display_text, font_size, &runs, None);
-
-        let cursor_pos = line.x_for_index(cursor);
-        let (selection, cursor) = if selected_range.is_empty() {
+        let (selections, cursor) = if selected_range.is_empty() {
+            let p = input.caret_point(&line, cursor);
             (
-                None,
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(1.), bounds.bottom() - bounds.top()),
-                    ),
-                    style.color,
-                )),
+                Vec::new(),
+                Some(fill(Bounds::new(point(bounds.left() + p.x, bounds.top() + p.y), size(px(1.), row_h)), caret_color)),
             )
         } else {
-            (
-                Some(fill(
+            let mut quads = Vec::new();
+            for (i, start) in starts.iter().enumerate() {
+                let end = starts.get(i + 1).copied().unwrap_or(text_len);
+                let (a, b) = (selected_range.start.max(*start), selected_range.end.min(end));
+                if a >= b {
+                    continue;
+                }
+                let base = offsets[i] - line.x_for_index(*start) - scroll;
+                quads.push(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(bounds.left() + base + line.x_for_index(a), bounds.top() + line_h * i as f32 * wrap as u8 as f32),
+                        point(bounds.left() + base + line.x_for_index(b), bounds.top() + line_h * i as f32 * wrap as u8 as f32 + row_h),
                     ),
                     input.selection_color,
-                )),
-                None,
-            )
+                ));
+            }
+            (quads, None)
         };
-        PrepaintState {
-            line: Some(line),
-            cursor,
-            selection,
-        }
+        PrepaintState { line: Some(line), cursor, selections }
     }
 
     fn paint(
@@ -727,19 +809,27 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
+        for selection in prepaint.selections.drain(..) {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .unwrap();
+        let (wrap, starts, offsets, scroll) = {
+            let input = self.input.read(cx);
+            (input.wrap, input.line_starts.clone(), input.line_offsets.clone(), input.scroll_x)
+        };
+        let line_h = window.line_height();
+        if wrap && starts.len() > 1 {
+            let mut pieces = line.cursor();
+            for (i, _) in starts.iter().enumerate() {
+                let end = starts.get(i + 1).copied().unwrap_or(line.text.len());
+                let piece = pieces.take_until(end);
+                let origin = point(bounds.left() + offsets[i], bounds.top() + line_h * i as f32);
+                piece.paint(origin, line_h, gpui::TextAlign::Left, None, window, cx).ok();
+            }
+        } else {
+            let origin = point(bounds.left() + offsets[0] - scroll, bounds.top());
+            line.paint(origin, window.line_height(), gpui::TextAlign::Left, None, window, cx).ok();
+        }
 
         if focus_handle.is_focused(window) && self.input.read(cx).caret_on {
             if let Some(cursor) = prepaint.cursor.take() {

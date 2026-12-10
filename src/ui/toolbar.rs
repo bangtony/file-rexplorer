@@ -101,7 +101,8 @@ impl Explorer {
                         .flex_none()
                         .items_center()
                         .h(px(26.))
-                        .px(px(8.))
+                        .pl(px(9.))
+                        .pr(px(11.))
                         .rounded(px(3.))
                         .text_size(px(14.))
                         .text_color(theme::c(0xf6f6f6))
@@ -182,14 +183,14 @@ impl Explorer {
         div()
             .id("address")
             .relative()
-            .child(closing_line)
             .flex()
             .flex_1()
             .min_w_0()
             .items_center()
-            .gap(px(4.))
+            .gap(px(7.))
             .h(px(32.))
-            .px(px(10.))
+            .pl(px(9.))
+            .pr(px(8.))
             .bg(theme::c(0x383838))
             .border_1()
             .border_color(if theme::is_light() { theme::pick(0, 0xe5e5e5) } else { theme::ca(0x00000000) })
@@ -215,6 +216,8 @@ impl Explorer {
                     .child(svg().path(icon).size(px(16.)).text_color(theme::c(0xe4e4e4))),
             )
             .child(self.render_breadcrumbs(cx))
+            // Last: an absolute child still takes part in `gap`, and first it pushed the icon 4 px.
+            .child(closing_line)
             .into_any_element()
     }
 
@@ -230,9 +233,9 @@ impl Explorer {
             .flex()
             .flex_none()
             .items_center()
-            .w(px(290.))
+            .w(px(264.))
             .h(px(32.))
-            .pl(px(6.))
+            .pl(px(if focused { 6. } else { 13. }))
             .pr(px(if has_text { 72. } else { 36. }))
             .bg(if focused { theme::c(0x1f1f1f) } else { theme::c(0x383838) })
             .border_1()
@@ -271,7 +274,7 @@ impl Explorer {
                         .child(svg().path(assets::SEARCH_CLEAR).size(px(10.)).text_color(theme::c(0xc8c8c8))),
                 )
             })
-            .child(div().absolute().right(px(12.)).top(px(8.)).child(svg().path(assets::SEARCH).size(px(15.)).text_color(theme::c(0xf0f0f0))))
+            .child(div().absolute().right(px(11.)).top(px(7.)).child(svg().path(assets::SEARCH).size(px(16.)).text_color(theme::c(0xf0f0f0))))
             .child(self.focus_underline_anim("search", focused))
             .into_any_element()
     }
@@ -304,6 +307,7 @@ impl Explorer {
         let (back, forward) = (tab.can_go_back(), tab.can_go_forward());
         let up = parent_of(&tab.path, &self.places).is_some();
         div()
+            .font_family(theme::FONT_WINUI)
             .flex()
             .flex_none()
             .items_center()
@@ -313,14 +317,14 @@ impl Explorer {
             .pr(px(10.))
             .bg(theme::toolbar_bg())
             .border_b_1()
-            .border_color(theme::c(0x323232))
+            .border_color(theme::c(0x3a3a3a))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(12.))
-                    .mr(px(6.))
+                    .mr(px(3.))
                     .child(nav_button("btn-back", assets::NAV_BACK, back).on_click(cx.listener(|this, _, _, cx| this.go_back(cx))))
                     .child(nav_button("btn-forward", assets::NAV_FORWARD, forward).on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))))
                     .child(nav_button("btn-up", assets::NAV_UP, up).on_click(cx.listener(|this, _, _, cx| this.go_up(cx))))

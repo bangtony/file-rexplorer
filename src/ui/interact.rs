@@ -70,12 +70,14 @@ impl Explorer {
         let Some(path) = tab.selected.iter().next().cloned() else { return };
         let Some(ix) = tab.entries.iter().position(|e| e.path == path) else { return };
         let entry = tab.entries[ix].clone();
+        let wrap = matches!(tab.eff_view(), ViewMode::XLarge | ViewMode::Large | ViewMode::Medium);
         self.close_menu(cx);
         let accent = Hsla::from(theme::c(0x0078d7));
         let input = cx.new(|cx| TextInput::new("", theme::c(0x9a9a9a).into(), accent, cx));
         let name = entry.name.clone();
         let dot = if entry.is_dir { None } else { name.rfind('.').filter(|d| *d > 0) };
         input.update(cx, |t, cx| {
+            t.wrap = wrap;
             t.set_text(name.clone(), false, cx);
             t.select_range(0..dot.unwrap_or(name.len()), cx);
         });
@@ -168,6 +170,24 @@ impl Explorer {
 
     pub(super) fn render_rename_box(&self, centered: bool) -> Option<AnyElement> {
         let rename = self.rename.as_ref()?;
+        if centered {
+            // Icon views: File Explorer's multi-line box, the name wrapped and centered under the icon.
+            return Some(
+                div()
+                    .relative()
+                    .w_full()
+                    .px(px(4.))
+                    .py(px(1.))
+                    .bg(theme::pick(0x212121, 0xffffff))
+                    .border_1()
+                    .border_color(theme::c(0xffffff))
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .text_color(theme::c(0xffffff))
+                    .child(rename.input.clone())
+                    .into_any_element(),
+            );
+        }
         let el = div()
             .flex()
             .flex_none()

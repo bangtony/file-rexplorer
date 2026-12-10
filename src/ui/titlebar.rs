@@ -25,11 +25,14 @@ fn window_button(id: &'static str, icon: &'static str, area: WindowControlArea, 
         .flex()
         .items_center()
         .justify_center()
-        .w(px(45.))
+        // Native caption buttons: 45 + 45 + 46 px (the close glyph sits 1 px right of centre).
+        .w(px(if close { 46. } else { 45. }))
         .h(px(32.))
+        .pb(px(3.))
+        .when(close, |el| el.pl(px(1.)))
         .window_control_area(area)
         .hover(move |s| if close { s.bg(theme::close_hover()) } else { s.bg(theme::subtle_hover()) })
-        .child(svg().path(icon).size(px(10.)).text_color(theme::chrome_text()))
+        .child(svg().path(icon).size(px(10.)).text_color(theme::white()))
 }
 
 impl Explorer {
@@ -54,8 +57,8 @@ impl Explorer {
             .w(px(theme::TAB_W))
             .min_w(px(theme::TAB_MIN_W))
             .flex_shrink(1.)
-            .pl(px(11.))
-            .pr(px(8.))
+            .pl(px(9.))
+            .pr(px(9.))
             .rounded_t(px(8.))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.switch_tab(id, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_tab(id, window, cx)))
@@ -112,6 +115,7 @@ impl Explorer {
                 .justify_center()
                 .w(px(24.))
                 .h(px(22.))
+                .mb(px(2.))
                 .rounded(px(4.))
                 .hover(|s| s.bg(theme::subtle_hover()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -147,6 +151,7 @@ impl Explorer {
         let tabs: Vec<AnyElement> = (0..self.tabs.len()).map(|i| self.render_tab(i, cx)).collect();
         let maximized = window.is_maximized();
         div()
+            .font_family(theme::FONT_WINUI)
             .flex()
             .flex_none()
             .items_end()
@@ -175,11 +180,11 @@ impl Explorer {
                             .w(px(32.))
                             .h(px(28.))
                             .mb(px(2.))
-                            .ml(px(7.))
+                            .ml(px(5.))
                             .rounded(px(4.))
                             .hover(|s| s.bg(theme::subtle_hover()))
                             .on_click(cx.listener(|this, _, _, cx| this.new_tab(super::start_page(), cx)))
-                            .child(svg().path(assets::TAB_ADD).size(px(12.)).text_color(theme::chrome_text())),
+                            .child(svg().path(assets::TAB_ADD).size(px(11.)).text_color(theme::chrome_text())),
                     ),
             )
             .child(div().flex_1().h_full().min_w(px(32.)).window_control_area(WindowControlArea::Drag))

@@ -66,4 +66,4 @@ The result is a single self-contained `target\release\file-rexplorer.exe`; `buil
 
 ## Status
 
-Version 0.1.0 — first release of the native Rust + GPUI edition. It is used daily on Windows 11, but expect rough edges.
+Version 0.1.2 — native Rust + GPUI edition. It is used daily on Windows 11, but expect rough edges.

@@ -512,7 +512,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 }
 
 pub fn parent_of(path: &str, places: &Places) -> Option<String> {
-    if path == RECYCLE_BIN {
+    // Like File Explorer, Up from This PC and the Recycle Bin goes to the Desktop.
+    if path == RECYCLE_BIN || path == THIS_PC {
         return Some(places.known.desktop.clone()).filter(|d| !d.is_empty());
     }
     if Places::is_virtual(path) {
