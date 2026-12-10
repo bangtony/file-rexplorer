@@ -240,6 +240,9 @@ impl Explorer {
             let extra = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.pane_extra_pending.remove(&path);
+                if this.pane_extra.len() >= 32 {
+                    this.pane_extra.clear();
+                }
                 this.pane_extra.insert(path, extra);
                 cx.notify();
             });
@@ -352,6 +355,9 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let text = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.preview_text.len() >= 16 {
+                    this.preview_text.clear();
+                }
                 this.preview_text.insert(path, text);
                 cx.notify();
             });

@@ -332,15 +332,47 @@ pub fn list_directory_fast(dir_path: &str, show_hidden: bool) -> Result<Vec<File
 }
 
 pub fn list_subdirectories(dir_path: &str, show_hidden: bool) -> Result<Vec<SubDirEntry>, String> {
-    let entries = list_directory_fast(dir_path, show_hidden)?;
-    let mut dirs: Vec<SubDirEntry> = entries
-        .into_iter()
-        .filter(|e| e.is_dir)
-        .map(|e| SubDirEntry {
-            name: e.name,
-            path: e.path,
-        })
-        .collect();
+    let trimmed = dir_path.trim_end_matches(['\\', '/']);
+    let search_pattern = format!("{}\\*", trimmed);
+    let pattern_w = to_wide_null(&search_pattern);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern_w.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    }
+    .map_err(|e| format!("Cannot open '{}': {}", dir_path, e))?;
+
+    let mut dirs = Vec::with_capacity(32);
+    let base_prefix = format!("{}\\", trimmed);
+
+    loop {
+        let attrs = data.dwFileAttributes;
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+            let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+            if show_hidden || (!is_hidden && !is_system) {
+                let name = wide_buf_to_string(&data.cFileName);
+                if name != "." && name != ".." {
+                    let mut full_path = String::with_capacity(base_prefix.len() + name.len());
+                    full_path.push_str(&base_prefix);
+                    full_path.push_str(&name);
+                    dirs.push(SubDirEntry { name, path: full_path });
+                }
+            }
+        }
+        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+            break;
+        }
+    }
+
+    let _ = unsafe { FindClose(handle) };
     dirs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     Ok(dirs)
 }

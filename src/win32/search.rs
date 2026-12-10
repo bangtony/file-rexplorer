@@ -1,11 +1,25 @@
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::fs::{get_drives, list_directory_fast, FileEntry};
 
 static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn search_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(2);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("search-{i}"))
+            .build()
+            .expect("search thread pool")
+    })
+}
 
 pub fn search_files(root: &str, query: &str, max_results: usize) -> Vec<FileEntry> {
     let q = query.trim().to_ascii_lowercase();
@@ -36,6 +50,7 @@ pub fn search_files(root: &str, query: &str, max_results: usize) -> Vec<FileEntr
 
         let next_frontier = Arc::new(Mutex::new(Vec::<String>::new()));
 
+        search_pool().install(|| {
         frontier.par_iter().for_each(|dir| {
             if SEARCH_GEN.load(Ordering::Relaxed) != my_gen {
                 return;
@@ -75,6 +90,7 @@ pub fn search_files(root: &str, query: &str, max_results: usize) -> Vec<FileEntr
                     next_frontier.lock().extend(local_dirs);
                 }
             }
+        });
         });
 
         frontier = Arc::try_unwrap(next_frontier)

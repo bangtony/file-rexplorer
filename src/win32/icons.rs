@@ -1,6 +1,4 @@
-use lru::LruCache;
 use parking_lot::Mutex;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::OnceLock;
 use windows::core::PCWSTR;
@@ -9,7 +7,8 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+    GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
@@ -32,47 +31,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::fs::to_wide_null;
 
-const MAX_ICON_CACHE_BYTES: usize = 2 * 1024 * 1024;
-
-struct BoundedIconCache {
-    lru: LruCache<String, Vec<u8>>,
-    total_bytes: usize,
-}
-
-impl BoundedIconCache {
-    fn new() -> Self {
-        Self {
-            lru: LruCache::new(NonZeroUsize::new(96).unwrap()),
-            total_bytes: 0,
-        }
+/// Windows Explorer only checks `desktop.ini` for a custom folder icon when the folder has
+/// `FILE_ATTRIBUTE_READONLY` or `FILE_ATTRIBUTE_SYSTEM` set. Normal folders all share one icon.
+pub fn has_custom_folder_icon(path: &str) -> bool {
+    let wide = to_wide_null(path);
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return false;
     }
-
-    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
-        self.lru.get(key).cloned()
-    }
-
-    fn put(&mut self, key: String, val: Vec<u8>) {
-        let add_len = val.len();
-        if add_len > MAX_ICON_CACHE_BYTES / 2 {
-            return;
-        }
-        if let Some(old) = self.lru.put(key, val) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.len());
-        }
-        self.total_bytes += add_len;
-        while self.total_bytes > MAX_ICON_CACHE_BYTES {
-            if let Some((_, evicted)) = self.lru.pop_lru() {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-fn icon_cache() -> &'static Mutex<BoundedIconCache> {
-    static CACHE: OnceLock<Mutex<BoundedIconCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BoundedIconCache::new()))
+    (attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0
 }
 
 fn shell_icon_lock() -> &'static Mutex<()> {
@@ -731,44 +698,35 @@ pub fn set_window_preview_icon(raw_hwnd: isize, target: &str) {
     }
 }
 
+pub fn cleanup_window_preview_icon(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    if let Some(old_raw) = prev_window_small_icons().lock().remove(&raw_hwnd) {
+        let old_h = HICON(old_raw as *mut std::ffi::c_void);
+        if !old_h.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(old_h);
+            }
+        }
+    }
+}
+
 pub fn get_icon_png(target: &str, is_dir: bool, size: IconSize, thumb_px: i32) -> Option<Vec<u8>> {
     if size == IconSize::Thumb && !target.starts_with("__") {
         let px = thumb_px.clamp(64, 384);
-        let key = format!("T{}:{}", px, target.to_ascii_lowercase());
-        if let Some(hit) = icon_cache().lock().get(&key) {
-            return Some(hit);
-        }
         if let Some(png) = extract_shell_thumbnail(target, px) {
-            icon_cache().lock().put(key, png.clone());
             return Some(png);
         }
         return get_icon_png(target, is_dir, IconSize::Jumbo, px);
     }
 
-    let size_tag = match size {
-        IconSize::Small => "S16",
-        IconSize::Large => "L48",
-        IconSize::Jumbo | IconSize::Thumb => "J256",
-    };
-
     if let Some(spec) = target.strip_prefix("__spec:") {
-        let key = format!("{}:spec:{}", size_tag, spec.to_ascii_lowercase());
-        if let Some(hit) = icon_cache().lock().get(&key) {
-            return Some(hit);
-        }
-        let png = extract_icon_spec(spec, size);
-        if let Some(ref data) = png {
-            icon_cache().lock().put(key, data.clone());
-        }
-        return png;
+        return extract_icon_spec(spec, size);
     }
 
     if target.starts_with("__") {
-        let key = format!("{}:{}", size_tag, target);
-        if let Some(hit) = icon_cache().lock().get(&key) {
-            return Some(hit);
-        }
-        let png = match target {
+        return match target {
             "__terminal" => {
                 extract_windows_terminal_icon(size)
                     .or_else(|| extract_icon_spec(r"C:\Windows\System32\cmd.exe,0", size))
@@ -790,10 +748,6 @@ pub fn get_icon_png(target: &str, is_dir: bool, size: IconSize, thumb_px: i32) -
             "__folder" => extract_path_icon("folder", FILE_ATTRIBUTE_DIRECTORY, true, size),
             _ => extract_path_icon("file", FILE_ATTRIBUTE_NORMAL, true, size),
         };
-        if let Some(ref data) = png {
-            icon_cache().lock().put(key, data.clone());
-        }
-        return png;
     }
 
     let ext = Path::new(target)
@@ -805,19 +759,7 @@ pub fn get_icon_png(target: &str, is_dir: bool, size: IconSize, thumb_px: i32) -
     let is_drive_root = target.len() <= 3 && target.as_bytes().get(1) == Some(&b':');
     let is_unique_icon = is_drive_root || matches!(ext.as_str(), "exe" | "lnk" | "ico" | "cur" | "ani" | "scr");
 
-    let cache_key = if is_dir && !is_drive_root {
-        format!("{}:dir:{}", size_tag, target.to_ascii_lowercase())
-    } else if is_unique_icon {
-        format!("{}:path:{}", size_tag, target.to_ascii_lowercase())
-    } else {
-        format!("{}:ext:.{}", size_tag, ext)
-    };
-
-    if let Some(hit) = icon_cache().lock().get(&cache_key) {
-        return Some(hit.clone());
-    }
-
-    let png = if is_unique_icon || is_dir {
+    if is_unique_icon || is_dir {
         extract_path_icon(
             target,
             if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL },
@@ -831,10 +773,5 @@ pub fn get_icon_png(target: &str, is_dir: bool, size: IconSize, thumb_px: i32) -
             format!("file.{}", ext)
         };
         extract_path_icon(&dummy, FILE_ATTRIBUTE_NORMAL, true, size)
-    };
-
-    if let Some(ref data) = png {
-        icon_cache().lock().put(cache_key, data.clone());
     }
-    png
 }

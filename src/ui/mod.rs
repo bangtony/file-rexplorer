@@ -116,13 +116,6 @@ fn create_host() {
     }
 }
 
-/// Warm the Shell context menus for a folder, a file and a drive (see `prewarm_context_menus`).
-fn prewarm_shell_menus() {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let drive = windir.get(..3).unwrap_or(r"C:\").to_string();
-    crate::win32::context_menu::prewarm_context_menus(vec![windir.clone(), format!(r"{windir}\win.ini"), format!(r"{windir}\explorer.exe"), drive]);
-}
-
 /// Taskbar Jump List mirrors Quick access. Test instances (`FILE_REXPLORER_INSTANCE`) leave the real one alone.
 pub(crate) fn sync_jumplist(items: Vec<crate::win32::context_menu::QuickAccessItem>) {
     if crate::win32::instance::instance_suffix().is_empty() {
@@ -184,6 +177,5 @@ pub fn run() {
         })
         .detach();
         open_window(cx, initial_path(arg));
-        prewarm_shell_menus();
     });
 }

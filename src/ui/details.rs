@@ -60,6 +60,7 @@ impl Explorer {
         let tab = self.tab_mut();
         tab.refilter(&props);
         self.props = props;
+        self.layout_key = None;
         self.relayout();
         cx.notify();
     }
@@ -79,8 +80,20 @@ impl Explorer {
     pub(super) fn relayout(&mut self) {
         let width = self.viewport_width();
         let tab = &self.tabs[self.active];
+        let eff = tab.eff_view();
+        let cols = if eff == ViewMode::Details || eff == ViewMode::Content {
+            1
+        } else {
+            let (min, gap) = eff.grid_min();
+            (((width + gap) / (min + gap)).floor() as usize).max(1)
+        };
+        let key = (tab.id, tab.generation, tab.entries.len(), eff, tab.group_by.clone(), tab.collapsed.len(), cols);
+        if self.layout_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.layout_key = Some(key);
         let mut layout = Vec::new();
-        if tab.eff_view() == ViewMode::Details {
+        if eff == ViewMode::Details {
             if let Some(col) = tab.group_by.clone() {
                 let mut current: Option<String> = None;
                 for (i, e) in tab.entries.iter().enumerate() {
@@ -97,12 +110,6 @@ impl Explorer {
                 layout = (0..tab.entries.len()).map(VItem::Row).collect();
             }
         } else {
-            let cols = if tab.eff_view() == ViewMode::Content {
-                1
-            } else {
-                let (min, gap) = tab.eff_view().grid_min();
-                (((width + gap) / (min + gap)).floor() as usize).max(1)
-            };
             let n = tab.entries.len();
             let mut i = 0;
             while i < n {
@@ -148,6 +155,9 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let values = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.props.len() > 512 {
+                    this.props.clear();
+                }
                 for (path, map) in values {
                     this.props_pending.remove(&path);
                     this.props.entry(path).or_default().extend(map);
@@ -989,22 +999,26 @@ impl Explorer {
         if let Some(message) = message {
             return pane.child(div().flex().flex_col().items_center().pt(px(56.)).px(px(20.)).text_size(px(13.)).text_color(theme::c(0xa0a0a0)).child(message));
         }
-        let visible: Vec<String> = {
-            let range = state.logical_scroll_top().item_ix;
-            let tab = self.tab();
-            tab.layout
-                .iter()
-                .skip(range)
-                .take(80)
-                .flat_map(|v| match v {
-                    VItem::Row(i) => vec![*i],
-                    VItem::Cards(a, b) => (*a..*b).collect(),
-                    VItem::Group(_) => vec![],
-                })
-                .filter_map(|i| tab.entries.get(i).map(|e| e.path.clone()))
-                .collect()
-        };
-        self.ensure_props(visible, cx);
+        let has_prop_cols = self.columns.iter().any(|c| matches!(c, ColId::Prop(_)))
+            || self.tab().sort_and_group().into_iter().any(|c| matches!(c, ColId::Prop(_)));
+        if has_prop_cols {
+            let visible: Vec<String> = {
+                let range = state.logical_scroll_top().item_ix;
+                let tab = self.tab();
+                tab.layout
+                    .iter()
+                    .skip(range)
+                    .take(80)
+                    .flat_map(|v| match v {
+                        VItem::Row(i) => vec![*i],
+                        VItem::Cards(a, b) => (*a..*b).collect(),
+                        VItem::Group(_) => vec![],
+                    })
+                    .filter_map(|i| tab.entries.get(i).map(|e| e.path.clone()))
+                    .collect()
+            };
+            self.ensure_props(visible, cx);
+        }
         // Like Explorer, the bar runs the full height, alongside the column header too.
         self.sb_hdr = if view == ViewMode::Details { 28.0 } else { 0.0 };
         let thumb = self.scrollbar_metrics();

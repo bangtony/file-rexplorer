@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     anchored, canvas, deferred, div, img, point, prelude::*, px, rgb, Animation, AnimationExt, AnyElement, Bounds, Context,
-    Hsla, Image, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window,
+    Hsla, MouseButton, MouseDownEvent, Pixels, Point, RenderImage, SharedString, Window,
 };
 
 use super::theme;
@@ -37,7 +37,7 @@ pub enum Mark {
 pub enum MenuIcon {
     None,
     Svg(&'static Icon),
-    Image(Arc<Image>),
+    Image(Arc<RenderImage>),
     Shell(String, bool),
 }
 

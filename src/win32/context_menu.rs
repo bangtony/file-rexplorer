@@ -33,7 +33,7 @@ use windows::Win32::UI::Shell::{
     CLSID_DragDropHelper, IContextMenu, IContextMenu2, IContextMenu3, IDragSourceHelper,
     IDragSourceHelper2, IEnumIDList, IShellFolder, IShellItemImageFactory, SHBindToObject,
     SHBindToParent, SHCreateItemFromParsingName, SHDoDragDrop, SHLoadIndirectString,
-    SHParseDisplayName, CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL,
+    SHParseDisplayName, CMF_ASYNCVERBSTATE, CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_ITEMMENU, CMF_NORMAL,
     CMINVOKECOMMANDINFOEX, CMIC_MASK_PTINVOKE, DSH_ALLOWDROPDESCRIPTIONTEXT, GCS_VERBW,
     SEE_MASK_UNICODE, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHDRAGIMAGE, SHGDN_FORPARSING,
     SHGDN_NORMAL, SIIGBF_BIGGERSIZEOK, DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
@@ -476,13 +476,153 @@ pub fn run_shell_menu_command(command_template: &str, target_path: &str) -> Resu
     Ok(())
 }
 
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, HMENU};
+
+struct MenuState {
+    cm: IContextMenu,
+    cm2: Option<IContextMenu2>,
+    cm3: Option<IContextMenu3>,
+    hmenu: HMENU,
+    pidls: Vec<*mut ITEMIDLIST>,
+    paths: Vec<String>,
+    from_recycle_bin: bool,
+    main_hwnd: HWND,
+    pt: POINT,
+}
+
+struct BuildReq {
+    main: isize,
+    paths: Vec<String>,
+    shift: bool,
+    qa: bool,
+    bin: bool,
+    pt: POINT,
+    out: Result<isize, String>,
+}
+
+struct MsgReq {
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    lres: LRESULT,
+    handled: bool,
+}
+
+struct FinishReq {
+    cmd: u32,
+    out: String,
+}
+
+const WM_MENU_BUILD: u32 = 0x8000 + 0x51;
+const WM_MENU_MSG: u32 = 0x8000 + 0x52;
+const WM_MENU_FINISH: u32 = 0x8000 + 0x53;
+
 thread_local! {
-    static ACTIVE_CM2: RefCell<Option<IContextMenu2>> = const { RefCell::new(None) };
-    static ACTIVE_CM3: RefCell<Option<IContextMenu3>> = const { RefCell::new(None) };
+    /// Lives on the shell-menu thread: the menu currently shown.
+    static MENU_STATE: RefCell<Option<MenuState>> = const { RefCell::new(None) };
+    /// On the UI thread while a menu is tracked: where to forward menu messages.
+    static MENU_WORKER_FOR_SUBCLASS: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+static MENU_WORKER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+unsafe extern "system" fn menu_worker_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MENU_BUILD => {
+            let r = &mut *(lparam.0 as *mut BuildReq);
+            r.out = build_menu(HWND(r.main as *mut std::ffi::c_void), &r.paths, r.shift, r.qa, r.bin, r.pt).map(|h| h.0 as isize);
+            LRESULT(0)
+        }
+        WM_MENU_MSG => {
+            let r = &mut *(lparam.0 as *mut MsgReq);
+            MENU_STATE.with(|m| {
+                let m = m.borrow();
+                let Some(st) = m.as_ref() else { return };
+                if let Some(cm3) = &st.cm3 {
+                    let mut lres = LRESULT(0);
+                    if cm3.HandleMenuMsg2(r.msg, r.wparam, r.lparam, Some(&mut lres)).is_ok() {
+                        r.lres = lres;
+                        r.handled = true;
+                        return;
+                    }
+                }
+                if r.msg != WM_MENUCHAR {
+                    if let Some(cm2) = &st.cm2 {
+                        if cm2.HandleMenuMsg(r.msg, r.wparam, r.lparam).is_ok() {
+                            r.lres = LRESULT(0);
+                            r.handled = true;
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MENU_FINISH => {
+            let r = &mut *(lparam.0 as *mut FinishReq);
+            r.out = finish_menu(r.cmd);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// The shell-menu thread (STA with a message-only window). Started lazily on the first right-click
+/// so third-party Shell extension DLLs are never loaded until actually needed.
+fn menu_worker() -> HWND {
+    use std::sync::atomic::Ordering;
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::SeqCst) {
+        let _ = std::thread::Builder::new().name("shell-menu".into()).spawn(move || unsafe {
+            // Full OLE (like the UI thread): packaged / IExplorerCommand verbs (Terminal, WinRAR 7,
+            // ChatGPT…) are not offered on a thread with plain COM.
+            let _ = OleInitialize(None);
+            let class = to_wide_null("FileRexplorerShellMenuWorker");
+            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+            let wc = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
+                lpfnWndProc: Some(menu_worker_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(class.as_ptr()),
+                ..Default::default()
+            };
+            windows::Win32::UI::WindowsAndMessaging::RegisterClassW(&wc);
+            let hwnd = windows::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+                Default::default(),
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            MENU_WORKER.store(hwnd.0 as isize, Ordering::SeqCst);
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            OleUninitialize();
+        });
+    }
+    for _ in 0..400 {
+        let h = MENU_WORKER.load(Ordering::SeqCst);
+        if h != 0 {
+            return HWND(h as *mut std::ffi::c_void);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    HWND::default()
 }
 
 const MENU_SUBCLASS_ID: usize = 0x5245_434D;
 
+/// Owner-drawn items and lazy submenus (WinRAR, Send to…) are answered by the handlers, which live
+/// on the shell-menu thread.
 unsafe extern "system" fn menu_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -491,38 +631,15 @@ unsafe extern "system" fn menu_subclass_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    match msg {
-        WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
-            let mut handled = false;
-            let mut res = LRESULT(0);
-
-            ACTIVE_CM3.with(|cell| {
-                if let Some(ref cm3) = *cell.borrow() {
-                    let mut lres = LRESULT(0);
-                    if cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut lres)).is_ok() {
-                        res = lres;
-                        handled = true;
-                    }
-                }
-            });
-            if handled {
-                return res;
-            }
-
-            if msg != WM_MENUCHAR {
-                ACTIVE_CM2.with(|cell| {
-                    if let Some(ref cm2) = *cell.borrow() {
-                        if cm2.HandleMenuMsg(msg, wparam, lparam).is_ok() {
-                            handled = true;
-                        }
-                    }
-                });
-                if handled {
-                    return LRESULT(0);
-                }
+    if matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+        let worker = MENU_WORKER_FOR_SUBCLASS.with(|w| w.get());
+        if worker != 0 {
+            let mut r = MsgReq { msg, wparam, lparam, lres: LRESULT(0), handled: false };
+            SendMessageW(HWND(worker as *mut std::ffi::c_void), WM_MENU_MSG, WPARAM(0), LPARAM(&mut r as *mut MsgReq as isize));
+            if r.handled {
+                return r.lres;
             }
         }
-        _ => {}
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
@@ -645,44 +762,9 @@ pub fn get_quick_access_items() -> Vec<QuickAccessItem> {
     items
 }
 
-/// Load the Shell context-menu handlers (WinRAR, Git, Visual Studio, packaged-app verbs…) once in the
-/// background, like a long-running Explorer has them, so the first right-click opens instantly and
-/// without the "app starting" cursor. The STA thread then parks forever (no CPU) to keep the handler
-/// DLLs and their COM servers alive in this process.
-pub fn prewarm_context_menus(paths: Vec<String>) {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let _ = std::thread::Builder::new().name("shell-menu-warm".into()).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        let mut keep: Vec<IContextMenu> = Vec::new();
-        for p in &paths {
-            let wide = to_wide_null(normalize_shell_parse_path(p));
-            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-            if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_err() || pidl.is_null() {
-                continue;
-            }
-            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-            if let Ok(folder) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child)) {
-                let kids = [child as *const ITEMIDLIST];
-                if let Ok(cm) = folder.GetUIObjectOf::<_, IContextMenu>(HWND::default(), &kids, None) {
-                    if let Ok(hmenu) = CreatePopupMenu() {
-                        let _ = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME);
-                        let _ = DestroyMenu(hmenu);
-                    }
-                    keep.push(cm);
-                }
-            }
-            CoTaskMemFree(Some(pidl as *const _));
-        }
-        loop {
-            std::thread::park();
-        }
-    });
-}
-
+/// Shows a real Shell context menu. Building it (where shell32 flips the cursor to "busy") and
+/// invoking the chosen verb happen on the shell-menu thread, so the window under the mouse never
+/// shows a wait cursor; this thread only tracks the finished menu.
 pub fn show_native_context_menu(
     raw_main_hwnd: isize,
     paths: &[String],
@@ -693,15 +775,25 @@ pub fn show_native_context_menu(
     if paths.is_empty() {
         return Ok("cancelled".to_string());
     }
-
     unsafe {
         let main_hwnd = HWND(raw_main_hwnd as *mut std::ffi::c_void);
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let result = show_native_context_menu_inner(main_hwnd, paths, shift_held, from_quick_access, from_recycle_bin);
-        if hr.is_ok() {
-            CoUninitialize();
+        let worker = menu_worker();
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mut req = BuildReq { main: raw_main_hwnd, paths: paths.to_vec(), shift: shift_held, qa: from_quick_access, bin: from_recycle_bin, pt, out: Err("Shell menu thread unavailable".into()) };
+        SendMessageW(worker, WM_MENU_BUILD, WPARAM(0), LPARAM(&mut req as *mut BuildReq as isize));
+        let hmenu = HMENU(req.out? as *mut std::ffi::c_void);
+
+        MENU_WORKER_FOR_SUBCLASS.with(|w| w.set(worker.0 as isize));
+        let subclassed = SetWindowSubclass(main_hwnd, Some(menu_subclass_proc), MENU_SUBCLASS_ID, 0).as_bool();
+        let cmd_id = TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN).0, pt.x, pt.y, main_hwnd, None).0 as u32;
+        if subclassed {
+            let _ = RemoveWindowSubclass(main_hwnd, Some(menu_subclass_proc), MENU_SUBCLASS_ID);
         }
-        result
+
+        let mut fin = FinishReq { cmd: cmd_id, out: String::new() };
+        SendMessageW(worker, WM_MENU_FINISH, WPARAM(0), LPARAM(&mut fin as *mut FinishReq as isize));
+        Ok(fin.out)
     }
 }
 
@@ -767,13 +859,15 @@ unsafe fn find_quick_access_child(target_path: &str) -> Option<(IShellFolder, *m
     None
 }
 
-unsafe fn show_native_context_menu_inner(
+/// Runs on the shell-menu thread: bind the items, build the Shell menu, keep its state for `finish_menu`.
+unsafe fn build_menu(
     main_hwnd: HWND,
     paths: &[String],
     shift_held: bool,
     from_quick_access: bool,
     from_recycle_bin: bool,
-) -> Result<String, String> {
+    pt: POINT,
+) -> Result<HMENU, String> {
     let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
     let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
     let mut parent_folder: Option<IShellFolder> = None;
@@ -836,10 +930,9 @@ unsafe fn show_native_context_menu_inner(
         return Err("No valid items".to_string());
     }
 
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-
-    let cm_res: Result<IContextMenu, _> = folder.GetUIObjectOf(main_hwnd, &child_pidls, None);
+    let owner = HWND(MENU_WORKER.load(std::sync::atomic::Ordering::SeqCst) as *mut std::ffi::c_void);
+    let _ = main_hwnd;
+    let cm_res: Result<IContextMenu, _> = folder.GetUIObjectOf(owner, &child_pidls, None);
     let cm = match cm_res {
         Ok(c) => c,
         Err(e) => {
@@ -859,7 +952,9 @@ unsafe fn show_native_context_menu_inner(
         }
     };
 
-    let mut flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME;
+    // As File Explorer does: item menu + async verb state, so packaged / out-of-process verbs
+    // (IExplorerCommand) don't block the menu while their server starts.
+    let mut flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME | CMF_ITEMMENU | CMF_ASYNCVERBSTATE;
     if shift_held {
         flags |= CMF_EXTENDEDVERBS;
     }
@@ -870,26 +965,18 @@ unsafe fn show_native_context_menu_inner(
         return Err(format!("QueryContextMenu failed: {}", e));
     }
 
-    ACTIVE_CM2.with(|c| *c.borrow_mut() = cm2);
-    ACTIVE_CM3.with(|c| *c.borrow_mut() = cm3);
+    MENU_STATE.with(|m| {
+        *m.borrow_mut() = Some(MenuState { cm, cm2, cm3, hmenu, pidls: full_pidls, paths: paths.to_vec(), from_recycle_bin, main_hwnd, pt });
+    });
+    Ok(hmenu)
+}
 
-    let subclassed = SetWindowSubclass(main_hwnd, Some(menu_subclass_proc), MENU_SUBCLASS_ID, 0).as_bool();
-    let cmd_id = TrackPopupMenuEx(
-        hmenu,
-        (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN).0,
-        pt.x,
-        pt.y,
-        main_hwnd,
-        None,
-    )
-    .0 as u32;
-    if subclassed {
-        let _ = RemoveWindowSubclass(main_hwnd, Some(menu_subclass_proc), MENU_SUBCLASS_ID);
-    }
-
-    ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
-    ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
-
+/// Runs on the shell-menu thread after the menu closed: resolve the verb and invoke it.
+unsafe fn finish_menu(cmd_id: u32) -> String {
+    let Some(MenuState { cm, hmenu, pidls: full_pidls, paths, from_recycle_bin, main_hwnd, pt, .. }) = MENU_STATE.with(|m| m.borrow_mut().take()) else {
+        return "cancelled".to_string();
+    };
+    let paths = &paths[..];
     let outcome = if cmd_id == 0 {
         "cancelled".to_string()
     } else {
@@ -958,8 +1045,10 @@ unsafe fn show_native_context_menu_inner(
     };
 
     let _ = DestroyMenu(hmenu);
-    cleanup_pidls(full_pidls);
-    Ok(outcome)
+    for p in full_pidls {
+        CoTaskMemFree(Some(p as *const _));
+    }
+    outcome
 }
 
 pub fn start_native_ole_drag(raw_hwnd: isize, paths: &[String]) -> Result<String, String> {

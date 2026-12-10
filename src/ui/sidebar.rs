@@ -48,6 +48,9 @@ impl Explorer {
             .into_iter()
             .map(|d| (d.name, d.path))
             .collect();
+        if self.tree.len() >= 64 {
+            self.tree.clear();
+        }
         self.tree.insert(parent.to_string(), kids.clone());
         kids
     }

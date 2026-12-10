@@ -256,6 +256,14 @@ pub struct Explorer {
     pub(super) qa_collapsed: bool,
     pub(super) fav_collapsed: bool,
     pub(super) favorites: Vec<super::prefs::Favorite>,
+    pub(super) last_qa_sync: Option<std::time::Instant>,
+    pub(super) layout_key: Option<(usize, u64, usize, ViewMode, Option<ColId>, usize, usize)>,
+}
+
+impl Drop for Explorer {
+    fn drop(&mut self) {
+        crate::win32::icons::cleanup_window_preview_icon(self.hwnd);
+    }
 }
 
 impl Explorer {
@@ -417,6 +425,8 @@ impl Explorer {
             qa_collapsed: super::prefs::bool("qaCollapsed", false),
             fav_collapsed: super::prefs::bool("favCollapsed", false),
             favorites: super::prefs::favorites(),
+            last_qa_sync: Some(std::time::Instant::now()),
+            layout_key: None,
         };
         explorer.persisted = explorer.pref_values();
         explorer.set_nav_anim(NavAnim::In);
@@ -621,29 +631,45 @@ impl Explorer {
         if self.tab().path == RECYCLE_BIN && self.tab().search.is_none() {
             self.refresh(cx);
         }
-        self.clipboard_has_files = crate::win32::shell::clipboard_get_files().map(|(p, _)| !p.is_empty()).unwrap_or(false);
+        let mut changed = false;
+        let has_files = crate::win32::shell::clipboard_get_files().map(|(p, _)| !p.is_empty()).unwrap_or(false);
+        if self.clipboard_has_files != has_files {
+            self.clipboard_has_files = has_files;
+            changed = true;
+        }
         let palette = crate::win32::mica::get_windows_accent_palette();
-        (self.accent, self.accent_light) = accent_pair(&palette);
-        let task = cx.background_executor().spawn(async move { crate::win32::context_menu::get_quick_access_items() });
-        cx.spawn(async move |this, cx| {
-            let items = task.await;
-            let _ = this.update(cx, |this, cx| {
-                super::sync_jumplist(items.clone());
-                if items.is_empty() {
-                    return;
-                }
-                let fresh: Vec<(String, String)> = items.into_iter().map(|q| (q.label, q.path)).collect();
-                if fresh != this.places.quick_access {
-                    this.places = Rc::new(this.places.with_quick_access(fresh));
-                    if this.tab().path == HOME && this.tab().search.is_none() {
-                        this.refresh(cx);
+        let (accent, accent_light) = accent_pair(&palette);
+        if self.accent != accent || self.accent_light != accent_light {
+            self.accent = accent;
+            self.accent_light = accent_light;
+            changed = true;
+        }
+        let due = self.last_qa_sync.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(30));
+        if due {
+            self.last_qa_sync = Some(std::time::Instant::now());
+            let task = cx.background_executor().spawn(async move { crate::win32::context_menu::get_quick_access_items() });
+            cx.spawn(async move |this, cx| {
+                let items = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    super::sync_jumplist(items.clone());
+                    if items.is_empty() {
+                        return;
                     }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+                    let fresh: Vec<(String, String)> = items.into_iter().map(|q| (q.label, q.path)).collect();
+                    if fresh != this.places.quick_access {
+                        this.places = Rc::new(this.places.with_quick_access(fresh));
+                        if this.tab().path == HOME && this.tab().search.is_none() {
+                            this.refresh(cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     pub(super) fn search_changed(&mut self, cx: &mut Context<Self>) {
@@ -1004,6 +1030,7 @@ impl Focusable for Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::icons::flush_evicted_images(window, cx);
         self.sync_window(window);
         self.sync_theme(cx);
         self.viewport_w = f32::from(window.viewport_size().width);
