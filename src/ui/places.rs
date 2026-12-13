@@ -28,9 +28,28 @@ impl Places {
         Places { known: self.known.clone(), drives: self.drives.clone(), quick_access }
     }
 
+    /// For a new window: Quick access from the cache when there is one (refreshed live on activation).
     pub fn load() -> Places {
+        Self::load_with(true)
+    }
+
+    /// With the live Quick access list (after it changed).
+    pub fn load_fresh() -> Places {
+        Self::load_with(false)
+    }
+
+    fn load_with(cached: bool) -> Places {
         let known = get_known_folders();
-        let mut quick_access: Vec<(String, String)> = crate::win32::context_menu::get_quick_access_items().into_iter().map(|q| (q.label, q.path)).collect();
+        crate::win32::instance::trace("  known-folders");
+        let cache = if cached { super::prefs::qa_cache() } else { None };
+        let mut quick_access: Vec<(String, String)> = match cache {
+            Some(items) => items,
+            None => {
+                let live: Vec<(String, String)> = crate::win32::context_menu::get_quick_access_items().into_iter().map(|q| (q.label, q.path)).collect();
+                super::prefs::save_qa_cache(&live);
+                live
+            }
+        };
         if quick_access.is_empty() {
             for (label, path) in [("Desktop", &known.desktop), ("Downloads", &known.downloads), ("Documents", &known.documents), ("Pictures", &known.pictures), ("Music", &known.music), ("Videos", &known.videos)] {
                 if !path.is_empty() {
@@ -39,14 +58,18 @@ impl Places {
             }
             quick_access.push((RECYCLE_BIN.to_string(), RECYCLE_BIN.to_string()));
         }
-        Places {
+        let quick_access = super::prefs::apply_qa_order(quick_access);
+        crate::win32::instance::trace("  quick-access");
+        let places = Places {
             known,
             drives: get_drives()
                 .into_iter()
                 .map(|d| Drive { path: d.path, name: d.display_name, kind: d.drive_type, total: d.total_bytes, free: d.free_bytes, system: d.is_system_drive, file_system: d.file_system })
                 .collect(),
             quick_access,
-        }
+        };
+        crate::win32::instance::trace("  drives");
+        places
     }
 
     fn known_folder(&self, path: &str) -> Option<&'static str> {

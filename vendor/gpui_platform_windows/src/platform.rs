@@ -187,9 +187,11 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
+        rex_trace("platform new");
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
+        rex_trace("ole");
         // A platform that can become windowed needs the real text system from the start: the app
         // keeps the one it's created with.
         let text_system: Arc<dyn PlatformTextSystem> = if !headless {
@@ -198,6 +200,7 @@ impl WindowsPlatform {
             Arc::new(gpui::NoopTextSystem::new())
         };
 
+        rex_trace("directwrite");
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -258,6 +261,7 @@ impl WindowsPlatform {
         let foreground_executor = ForegroundExecutor::new(dispatcher);
         let system_notifications = SystemNotificationState::new(&foreground_executor);
 
+        rex_trace("platform window");
         let drop_target_helper: Option<IDropTargetHelper> = if !headless {
             Some(unsafe {
                 CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
@@ -266,6 +270,7 @@ impl WindowsPlatform {
         } else {
             None
         };
+        rex_trace("drop helper");
         let icon = if !headless {
             load_icon().unwrap_or_default()
         } else {
@@ -425,6 +430,7 @@ impl WindowsPlatform {
 
     fn attach_gpu(&self) -> Result<()> {
         let graphics = GraphicsSession::new(self.disable_direct_composition)?;
+        rex_trace("graphics session");
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
         let device_monitor = graphics.device_monitor(move |recovered| {
@@ -438,7 +444,15 @@ impl WindowsPlatform {
                     Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
                 );
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            // File Rexplorer: the start-up switch from WARP to the hardware device is not a
+            // device loss; redraw right away so no window shows an empty frame.
+            #[cfg(feature = "d3d11")]
+            let upgrade = gpui_renderer_d3d11::is_hardware_upgrade();
+            #[cfg(not(feature = "d3d11"))]
+            let upgrade = false;
+            if !upgrade {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
             unsafe {
                 SendMessageW(
                     platform_window.as_raw(),
@@ -606,9 +620,11 @@ impl Platform for WindowsPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+        rex_trace("run");
         if !self.headless {
             self.connect_initially();
         }
+        rex_trace("gpu attached");
         on_finish_launching();
 
         let mut msg = MSG::default();
@@ -2086,5 +2102,26 @@ mod tests {
                 vec![6],
             )),
         );
+    }
+}
+
+/// File Rexplorer startup trace (`FILE_REXPLORER_TRACE`), same format as the app's.
+pub(crate) fn rex_trace(label: &str) {
+    use std::sync::OnceLock;
+    static PATH: OnceLock<Option<String>> = OnceLock::new();
+    let Some(path) = PATH.get_or_init(|| std::env::var("FILE_REXPLORER_TRACE").ok().filter(|p| !p.is_empty())) else { return };
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let now = unsafe {
+        let _ = GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u);
+        GetSystemTimePreciseAsFileTime()
+    };
+    let ms = (ft(now).saturating_sub(ft(c))) as f64 / 10_000.0;
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{ms:8.1}   gp: {label}");
     }
 }

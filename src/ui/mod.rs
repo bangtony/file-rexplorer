@@ -11,6 +11,7 @@ mod interact;
 mod menu;
 mod model;
 mod pane;
+mod picker;
 mod places;
 mod prefs;
 mod dashboard;
@@ -19,6 +20,7 @@ mod status;
 mod text_input;
 mod theme;
 mod titlebar;
+mod update;
 mod toolbar;
 
 use std::cell::RefCell;
@@ -130,8 +132,26 @@ fn hwnd_of(window: &Window) -> isize {
     }
 }
 
+/// The first window's places (known folders, drives, Quick access — ~25 ms of shell calls),
+/// loaded on a worker thread while GPUI starts up.
+static PRELOADED_PLACES: std::sync::Mutex<Option<std::thread::JoinHandle<Places>>> = std::sync::Mutex::new(None);
+
+fn preload_places() {
+    if let Ok(handle) = std::thread::Builder::new().name("places".into()).spawn(Places::load) {
+        if let Ok(mut slot) = PRELOADED_PLACES.lock() {
+            *slot = Some(handle);
+        }
+    }
+}
+
+fn take_places() -> Places {
+    let preloaded = PRELOADED_PLACES.lock().ok().and_then(|mut slot| slot.take());
+    preloaded.and_then(|h| h.join().ok()).unwrap_or_else(Places::load)
+}
+
 pub fn open_window(cx: &mut App, path: String) {
-    let places = Rc::new(Places::load());
+    let places = Rc::new(take_places());
+    crate::win32::instance::trace("places");
     let bounds = Bounds::centered(None, size(px(1220.), px(760.)), cx);
     let maximized = prefs::raw("windowMaximized").as_deref() == Some("1");
     let options = WindowOptions {
@@ -144,20 +164,103 @@ pub fn open_window(cx: &mut App, path: String) {
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
+        crate::win32::instance::trace("window-created");
         let hwnd = hwnd_of(window);
         crate::win32::mica::apply_win11_effects(hwnd, !theme::is_light());
-        cx.new(|cx| Explorer::new(path, places, hwnd, window, cx))
+        let view = cx.new(|cx| Explorer::new(path, places, hwnd, window, cx));
+        crate::win32::instance::trace("explorer-new");
+        view
     })
     .detach();
     cx.activate(true);
 }
 
+/// `--pick <request.json>`: run as an Open / Save / Select Folder dialog for another app.
+fn pick_request() -> Option<picker::PickRequest> {
+    let args: Vec<String> = std::env::args().collect();
+    let i = args.iter().position(|a| a == "--pick")?;
+    picker::PickRequest::load(args.get(i + 1)?)
+}
+
+/// The dialog runs in a process of its own (no forwarding to a running File Rexplorer, no host
+/// window), owned by the asking app's window, and exits once a choice is made or it is closed.
+fn run_picker(req: picker::PickRequest) {
+    gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
+        theme::set_light(theme::resolve(prefs::raw("theme").as_deref()));
+        cx.set_text_rendering_mode(gpui::TextRenderingMode::PlatformDefault);
+        text_input::bind_keys(cx);
+        explorer::bind_keys(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let title = if !req.title.is_empty() {
+            req.title.clone()
+        } else {
+            match req.mode {
+                picker::PickMode::Open => "Open".to_string(),
+                picker::PickMode::Save => "Save As".to_string(),
+                picker::PickMode::Folder => "Select Folder".to_string(),
+            }
+        };
+        let folder = req.folder.trim_end_matches('\\').to_string();
+        let path = if std::path::Path::new(&req.folder).is_dir() { if folder.len() == 2 { format!("{folder}\\") } else { folder } } else { start_page() };
+        let places = Rc::new(Places::load());
+        let bounds = Bounds::centered(None, size(px(1000.), px(640.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some(title.into()), appears_transparent: true, traffic_light_position: None }),
+            window_min_size: Some(size(px(780.), px(480.))),
+            window_background: WindowBackgroundAppearance::Opaque,
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        let owner = req.owner;
+        cx.open_window(options, move |window, cx| {
+            let hwnd = hwnd_of(window);
+            crate::win32::mica::apply_win11_effects(hwnd, !theme::is_light());
+            if owner != 0 {
+                // Owned by the asking app's window: stays above it, minimizes with it.
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(HWND(hwnd as *mut _), windows::Win32::UI::WindowsAndMessaging::GWLP_HWNDPARENT, owner);
+                }
+            }
+            cx.new(|cx| {
+                let mut e = Explorer::new(path, places, hwnd, window, cx);
+                e.init_picker(req, window, cx);
+                e
+            })
+        })
+        .detach();
+        cx.activate(true);
+    });
+}
+
 pub fn run() {
+    if let Some(req) = pick_request() {
+        return run_picker(req);
+    }
+    // `--default-manager on|off`: same as Options → Default file manager, without a window.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--default-manager") {
+        let on = args.get(i + 1).map(|v| v == "on").unwrap_or(true);
+        let ok = crate::win32::integration::set_default_manager(on).is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    // Restarted by an update: let the old process finish exiting first, so this one doesn't
+    // forward its path to it.
+    crate::win32::update::wait_for_previous();
     let arg = crate::win32::instance::extract_cli_open_path();
     if forward_to_running(&arg) {
         return;
     }
+    crate::win32::instance::trace("forward-checked");
+    preload_places();
     gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
+        crate::win32::instance::trace("gpui-ready");
         theme::set_light(theme::resolve(prefs::raw("theme").as_deref()));
         // File Explorer's nav pane, file list and status bar (DirectUI) use ClearType like the system
         // setting; GPUI's platform default follows it, so most text matches native sharpness.
@@ -179,6 +282,8 @@ pub fn run() {
             }
         })
         .detach();
+        update::init(cx);
         open_window(cx, initial_path(arg));
+        update::startup(cx);
     });
 }

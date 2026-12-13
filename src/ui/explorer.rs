@@ -178,10 +178,14 @@ pub struct Explorer {
     pub(super) col_drag: Option<(ColId, f32, f32)>,
     pub(super) menu: Option<OpenMenu>,
     pub(super) menu_generation: usize,
+    pub(super) menu_closing: Option<super::menu::ClosingMenu>,
+    pub(super) menu_render_closing: bool,
     pub(super) bounds: BoundsMap,
     pub(super) pane: Option<PaneMode>,
     pub(super) pane_closing: Option<PaneMode>,
     pub(super) pane_generation: usize,
+    /// When the pane's current slide animation started (the list scrollbar follows it).
+    pub(super) pane_slide_at: Option<std::time::Instant>,
     pub(super) pane_key: String,
     pub(super) pane_morph: usize,
     pub(super) pane_extra: HashMap<String, Vec<(String, String)>>,
@@ -197,6 +201,8 @@ pub struct Explorer {
     pub(super) dialog: Option<super::dialog::Dialog>,
     pub(super) dialog_focus: FocusHandle,
     pub(super) dialog_generation: usize,
+    /// A closed dialog playing its fade-out (drawn behind an input-blocking cover).
+    pub(super) dialog_closing: Option<super::dialog::Dialog>,
     pub(super) pending_rename: Option<String>,
     pub(super) rename_on_render: Option<String>,
     pub(super) rename: Option<super::interact::Rename>,
@@ -206,6 +212,10 @@ pub struct Explorer {
     pub(super) marquee: Option<super::interact::Marquee>,
     pub(super) col_move: Option<super::interact::ColMove>,
     pub(super) suppress_header_click: bool,
+    pub(super) nav_move: Option<super::sidebar::NavMove>,
+    pub(super) suppress_nav_click: bool,
+    /// Open / Save / Select Folder dialog mode (`--pick`).
+    pub(super) picker: Option<super::picker::Picker>,
     pub(super) tip: Option<super::interact::Tip>,
     pub(super) tip_generation: usize,
     pub(super) tip_cache: HashMap<String, String>,
@@ -258,6 +268,9 @@ pub struct Explorer {
     pub(super) favorites: Vec<super::prefs::Favorite>,
     pub(super) last_qa_sync: Option<std::time::Instant>,
     pub(super) layout_key: Option<(usize, u64, usize, ViewMode, Option<ColId>, usize, usize)>,
+    /// Bumped whenever the virtual list's items change, so their height hints are re-applied.
+    pub(super) layout_epoch: u64,
+    pub(super) list_hint: Rc<std::cell::Cell<Option<(usize, u64, i32, usize, i32)>>>,
 }
 
 impl Drop for Explorer {
@@ -299,6 +312,7 @@ impl Explorer {
             cx.notify();
         })
         .detach();
+        cx.observe_global::<super::update::Updater>(|_, cx| cx.notify()).detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.on_activated(cx);
@@ -348,10 +362,13 @@ impl Explorer {
             col_drag: None,
             menu: None,
             menu_generation: 0,
+            menu_closing: None,
+            menu_render_closing: false,
             bounds: Default::default(),
             pane,
             pane_closing: None,
             pane_generation: 0,
+            pane_slide_at: None,
             pane_key: String::new(),
             pane_morph: 0,
             pane_extra: HashMap::new(),
@@ -367,6 +384,7 @@ impl Explorer {
             dialog: None,
             dialog_focus: cx.focus_handle(),
             dialog_generation: 0,
+            dialog_closing: None,
             pending_rename: None,
             rename_on_render: None,
             rename: None,
@@ -376,6 +394,9 @@ impl Explorer {
             marquee: None,
             col_move: None,
             suppress_header_click: false,
+            nav_move: None,
+            suppress_nav_click: false,
+            picker: None,
             tip: None,
             tip_generation: 0,
             tip_cache: HashMap::new(),
@@ -427,6 +448,8 @@ impl Explorer {
             favorites: super::prefs::favorites(),
             last_qa_sync: Some(std::time::Instant::now()),
             layout_key: None,
+            layout_epoch: 0,
+            list_hint: Default::default(),
         };
         explorer.persisted = explorer.pref_values();
         explorer.set_nav_anim(NavAnim::In);
@@ -440,6 +463,92 @@ impl Explorer {
 
     pub(super) fn tab_mut(&mut self) -> &mut TabState {
         &mut self.tabs[self.active]
+    }
+
+    fn root_mouse_move(&mut self, e: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
+        let this = self;
+        if let Some((start_x, start_w)) = this.splitter_drag {
+            this.sidebar_w = (start_w + f32::from(e.position.x) - start_x).clamp(135.0, 420.0);
+            cx.notify();
+        }
+        if this.thumb_drag.is_some() {
+            this.drag_thumb(f32::from(e.position.y), cx);
+        }
+        if let Some((col, start_x, start_w)) = this.col_drag.clone() {
+            let w = (start_w + f32::from(e.position.x) - start_x).clamp(col.min_width(), 900.0);
+            this.col_widths.insert(col, w);
+            this.relayout();
+            cx.notify();
+        }
+        if this.drag_pending.is_some() {
+            this.drag_move(e, cx);
+        }
+        if this.marquee.is_some() {
+            this.marquee_move(e, cx);
+        }
+        if this.nav_move.is_some() {
+            if e.dragging() {
+                this.nav_move_update(f32::from(e.position.y), cx);
+            } else {
+                this.nav_move = None;
+                cx.notify();
+            }
+        }
+        if this.col_move.is_some() {
+            if e.dragging() {
+                this.col_move_update(f32::from(e.position.x), cx);
+            } else {
+                this.col_move = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn root_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let this = self;
+        this.splitter_drag = None;
+        this.arrow_hold = None;
+        this.col_drag = None;
+        this.drag_pending = None;
+        if this.col_move_finish(cx) {
+            this.suppress_header_click = true;
+        }
+        if this.nav_move_finish(cx) {
+            this.suppress_nav_click = true;
+        }
+        if this.marquee.take().is_some() {
+            cx.notify();
+        }
+        if this.thumb_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn outside_drag_listener(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity().downgrade();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let inside = |p: gpui::Point<gpui::Pixels>, window: &Window| {
+                    let size = window.viewport_size();
+                    p.x >= px(0.) && p.y >= px(0.) && p.x < size.width && p.y < size.height
+                };
+                let e1 = entity.clone();
+                window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && !inside(e.position, window) {
+                        let _ = e1.update(cx, |this, cx| this.root_mouse_move(e, cx));
+                    }
+                });
+                let e2 = entity.clone();
+                window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && e.button == MouseButton::Left && !inside(e.position, window) {
+                        let _ = e2.update(cx, |this, cx| this.root_mouse_up(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     pub(super) fn row_height(&self) -> f32 {
@@ -521,6 +630,7 @@ impl Explorer {
     }
 
     fn finish_load(&mut self, id: usize, generation: u64, result: Result<Vec<Entry>, String>, cx: &mut Context<Self>) {
+        crate::win32::instance::trace("folder-loaded");
         let props = std::mem::take(&mut self.props);
         let pending = self.pending_rename.take();
         let active_id = self.tab().id;
@@ -651,11 +761,15 @@ impl Explorer {
             cx.spawn(async move |this, cx| {
                 let items = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    super::sync_jumplist(items.clone());
+                    if !super::picker::active() {
+                        super::sync_jumplist(items.clone());
+                    }
                     if items.is_empty() {
                         return;
                     }
-                    let fresh: Vec<(String, String)> = items.into_iter().map(|q| (q.label, q.path)).collect();
+                    let live: Vec<(String, String)> = items.into_iter().map(|q| (q.label, q.path)).collect();
+                    super::prefs::save_qa_cache(&live);
+                    let fresh = super::prefs::apply_qa_order(live);
                     if fresh != this.places.quick_access {
                         this.places = Rc::new(this.places.with_quick_access(fresh));
                         if this.tab().path == HOME && this.tab().search.is_none() {
@@ -825,7 +939,7 @@ impl Explorer {
         let Some(entry) = self.tab().entries.get(index).cloned() else { return };
         if entry.is_dir {
             self.navigate(entry.path, cx);
-        } else {
+        } else if !self.picker_open_file(&entry.path, cx) {
             let _ = crate::win32::shell::open_path(&entry.path);
         }
     }
@@ -1035,6 +1149,10 @@ impl Render for Explorer {
         self.sync_theme(cx);
         self.viewport_w = f32::from(window.viewport_size().width);
         let maximized = if window.is_maximized() { "1" } else { "0" };
+        // A picker window keeps the user's window state and settings as they are.
+        if super::picker::active() {
+            self.persisted.insert("windowMaximized", maximized.to_string());
+        }
         if self.persisted.get("windowMaximized").map(String::as_str) != Some(maximized) {
             if self.persisted.contains_key("windowMaximized") || maximized == "1" {
                 super::prefs::set_raw("windowMaximized", maximized.to_string());
@@ -1043,7 +1161,9 @@ impl Render for Explorer {
         }
         self.sync_watch(cx);
         self.sync_columns();
-        self.persist();
+        if !super::picker::active() {
+            self.persist();
+        }
         if let Some(path) = self.rename_on_render.take() {
             if self.tab().selected.len() == 1 && self.tab().selected.contains(&path) {
                 self.start_rename(window, cx);
@@ -1192,50 +1312,11 @@ impl Render for Explorer {
                     this.native_menu(paths, first, false, false, in_bin, window, cx);
                 }
             }))
-            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
-                if let Some((start_x, start_w)) = this.splitter_drag {
-                    this.sidebar_w = (start_w + f32::from(e.position.x) - start_x).clamp(135.0, 420.0);
-                    cx.notify();
-                }
-                if this.thumb_drag.is_some() {
-                    this.drag_thumb(f32::from(e.position.y), cx);
-                }
-                if let Some((col, start_x, start_w)) = this.col_drag.clone() {
-                    let w = (start_w + f32::from(e.position.x) - start_x).clamp(col.min_width(), 900.0);
-                    this.col_widths.insert(col, w);
-                    this.relayout();
-                    cx.notify();
-                }
-                if this.drag_pending.is_some() {
-                    this.drag_move(e, cx);
-                }
-                if this.marquee.is_some() {
-                    this.marquee_move(e, cx);
-                }
-                if this.col_move.is_some() {
-                    if e.dragging() {
-                        this.col_move_update(f32::from(e.position.x), cx);
-                    } else {
-                        this.col_move = None;
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.splitter_drag = None;
-                this.arrow_hold = None;
-                this.col_drag = None;
-                this.drag_pending = None;
-                if this.col_move_finish(cx) {
-                    this.suppress_header_click = true;
-                }
-                if this.marquee.take().is_some() {
-                    cx.notify();
-                }
-                if this.thumb_drag.take().is_some() {
-                    cx.notify();
-                }
-            }))
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| this.root_mouse_move(e, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.root_mouse_up(cx)))
+            // GPUI captures the mouse while a button is down, but element listeners only fire over the
+            // window: keep scrollbar/splitter/column/marquee drags going outside it, like native controls.
+            .child(self.outside_drag_listener(cx))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, _, cx| this.go_back(cx)))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, _, cx| this.go_forward(cx)))
             .relative()
@@ -1259,11 +1340,13 @@ impl Render for Explorer {
                     .bg(theme::content_bg())
                     .when(self.show_nav, |el| el.child(self.render_sidebar(cx)))
                     .child(self.render_details(window, cx))
-                    .when_some(self.render_pane(cx), |el, pane| el.child(pane)),
+                    .when_some(self.render_pane(window, cx), |el, pane| el.child(pane)),
             )
             .child(self.render_status(cx))
+            .when_some(self.render_picker_bar(cx), |el, bar| el.child(bar))
             .when_some(self.render_marquee(), |el, m| el.child(m))
             .when_some(self.render_col_move(window), |el, m| el.child(m))
+            .when_some(self.render_nav_move(window, cx), |el, m| el.child(m))
             .when_some(self.render_tip(window), |el, t| el.child(t))
             .when_some(self.render_menus(cx), |el, m| el.child(m))
             .when_some(self.render_toast(), |el, t| el.child(t))

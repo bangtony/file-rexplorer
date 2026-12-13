@@ -1,9 +1,15 @@
 [package]
 name = "file-rexplorer"
-version = "0.1.2"
+version = "0.2.0"
 description = "File Rexplorer — native Windows 11 File Explorer written in Rust with GPUI"
 authors = ["File Rexplorer"]
 edition = "2021"
+
+# `dialogs`: rexplorer_dialogs.dll, the shim that shows File Rexplorer as other apps' Open /
+# Save / Select Folder dialog (built next to file-rexplorer.exe).
+[workspace]
+members = ["dialogs"]
+default-members = [".", "dialogs"]
 
 [dependencies]
 gpui = "0.3.0"
@@ -21,6 +27,7 @@ notify = "6.1"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Networking_WinHttp",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -52,3 +59,6 @@ strip = true
 # way Windows Explorer's DirectUI draws it.
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+# Local copy of GPUI's D3D11 renderer: the GPU device is created on a worker thread at startup,
+# in parallel with the rest of the launch (driver loading is most of the cold start).
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

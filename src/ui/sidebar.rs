@@ -24,6 +24,21 @@ pub struct NavRow {
     parent: String,
 }
 
+/// Drag-to-reorder of a pinned Quick access row (like column headers): the row lifts and follows
+/// the pointer, the rows it passes slide over by one row height.
+pub struct NavMove {
+    pub path: String,
+    pub from: usize,
+    pub start_y: f32,
+    pub active: bool,
+    pub target: usize,
+    /// Each pinned row's vertical offset (animated from, to) and the slide generation.
+    pub shifts: std::collections::HashMap<String, (f32, f32)>,
+    pub gen: u64,
+}
+
+const NAV_ROW_H: f32 = 24.;
+
 pub enum NavItem {
     Row(NavRow),
     Divider,
@@ -320,6 +335,9 @@ impl Explorer {
             .text_color(theme::c(0xffffff))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
+                if std::mem::take(&mut this.suppress_nav_click) {
+                    return;
+                }
                 if path == LIBRARIES {
                     this.toggle_tree(path.clone(), cx);
                 } else {
@@ -348,6 +366,20 @@ impl Explorer {
                 this.drop_paths(paths, dest.clone(), cx);
             }));
         }
+        if row.pinned {
+            let drag_path = row.path.clone();
+            let moving = self.nav_move.as_ref().is_some_and(|m| m.active && m.path == row.path);
+            el = el
+                .relative()
+                .child(super::menu::tracker(&self.bounds, format!("qa-{}", row.path)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                    this.suppress_nav_click = false;
+                    if let Some(from) = this.places.quick_access.iter().position(|(_, p)| this.places.normalize(p) == drag_path) {
+                        this.nav_move = Some(NavMove { path: drag_path.clone(), from, start_y: f32::from(e.position.y), active: false, target: from, shifts: Default::default(), gen: 0 });
+                    }
+                }))
+                .when(moving, |el| el.opacity(0.));
+        }
         el = if active { el.bg(theme::c(0x525252)) } else { el.bg(theme::c(0x191919)).hover(|s| s.bg(theme::c(0x2d2d2d))) };
         // Native nav pane: chevron, 6 px, 16 px icon, 5 px, label; pins sit at the right edge.
         el.child(chevron)
@@ -374,7 +406,22 @@ impl Explorer {
                         self.nav_scroll.scroll_to_item(rows.len());
                     }
                     let anim = self.tree_anim.clone().filter(|(p, _)| *p == row.parent);
+                    let shift = if row.pinned { self.nav_move.as_ref().filter(|m| m.active).and_then(|m| m.shifts.get(&row.path).map(|s| (*s, m.gen))) } else { None };
+                    let key = row.path.clone();
                     let el = self.render_nav_row(i, row, &current, cx);
+                    let el = match shift {
+                        Some(((from, to), gen)) if from != to => {
+                            let ease = super::anim::fluent_out();
+                            div()
+                                .relative()
+                                .flex_none()
+                                .child(el)
+                                .with_animation(SharedString::from(format!("ns-{key}-{gen}")), Animation::new(Duration::from_millis(180)), move |el, t| el.top(px(from + (to - from) * ease(t))))
+                                .into_any_element()
+                        }
+                        Some(((_, to), _)) => div().relative().flex_none().top(px(to)).child(el).into_any_element(),
+                        None => el,
+                    };
                     rows.push(match anim {
                         Some((_, seq)) => {
                             let stagger = tree_rank;
@@ -443,6 +490,93 @@ impl Explorer {
 }
 
 impl Explorer {
+    pub(super) fn nav_move_update(&mut self, y: f32, cx: &mut Context<Self>) {
+        let n = self.places.quick_access.len();
+        let Some(mv) = self.nav_move.as_mut() else { return };
+        let dy = y - mv.start_y;
+        if !mv.active && dy.abs() < 5. {
+            return;
+        }
+        let first = !mv.active;
+        mv.active = true;
+        let target = (mv.from as f32 + (dy / NAV_ROW_H).round()).clamp(0., n.saturating_sub(1) as f32) as usize;
+        if first || target != mv.target {
+            let from = mv.from;
+            mv.target = target;
+            mv.gen += 1;
+            let mut shifts = std::collections::HashMap::new();
+            for (i, (_, p)) in self.places.quick_access.iter().enumerate() {
+                let to = if target > from && i > from && i <= target {
+                    -NAV_ROW_H
+                } else if target < from && i >= target && i < from {
+                    NAV_ROW_H
+                } else {
+                    0.
+                };
+                let key = self.places.normalize(p);
+                let prev = mv.shifts.get(&key).map(|s| s.1).unwrap_or(0.);
+                shifts.insert(key, (prev, to));
+            }
+            mv.shifts = shifts;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn nav_move_finish(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(mv) = self.nav_move.take() else { return false };
+        if !mv.active {
+            return false;
+        }
+        if mv.target != mv.from && mv.from < self.places.quick_access.len() {
+            let mut list = self.places.quick_access.clone();
+            let item = list.remove(mv.from);
+            list.insert(mv.target.min(list.len()), item);
+            super::prefs::save_qa_order(&list);
+            self.places = std::rc::Rc::new(self.places.with_quick_access(list));
+            if self.tab().path == HOME && self.tab().search.is_none() {
+                self.refresh(cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// The lifted row: follows the pointer vertically, kept within the pinned block.
+    pub(super) fn render_nav_move(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mv = self.nav_move.as_ref().filter(|m| m.active)?;
+        let b = self.bounds.borrow().get(&format!("qa-{}", mv.path)).copied()?;
+        let (label, raw) = self.places.quick_access.get(mv.from)?.clone();
+        let n = self.places.quick_access.len();
+        let dy = (f32::from(window.mouse_position().y) - mv.start_y).clamp(-(mv.from as f32) * NAV_ROW_H, (n - 1 - mv.from) as f32 * NAV_ROW_H);
+        // Tracked bounds slide with the row's own offset; undo it to get the row's original place.
+        let own = mv.shifts.get(&mv.path).map(|s| s.1).unwrap_or(0.);
+        let icon = small_icon(cx, &self.icon_for(&raw), true);
+        let pin = small_icon(cx, "__pin", false);
+        Some(
+            div()
+                .absolute()
+                .left(b.left())
+                .top(b.top() - px(own) + px(dy))
+                .w(b.size.width)
+                .h(b.size.height)
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .pl(px(6.))
+                .bg(theme::c(0x3d3d3d))
+                .shadow_md()
+                .text_color(theme::c(0xffffff))
+                .child(div().size(px(14.)).flex_none())
+                .child(match icon {
+                    Some(image) => img(image).size(px(16.)).flex_none().ml(px(4.)).into_any_element(),
+                    None => div().size(px(16.)).flex_none().ml(px(4.)).into_any_element(),
+                })
+                .child(div().flex_1().min_w_0().ml(px(5.)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).child(label))
+                .when_some(pin, |el, pin| el.child(img(pin).size(px(16.)).flex_none()))
+                .into_any_element(),
+        )
+    }
+
     fn sidebar_menu(&mut self, path: String, pinned: bool, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if path == LIBRARIES {
             let target = "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}".to_string();

@@ -4,5 +4,6 @@ mod ui;
 mod win32;
 
 fn main() {
+    win32::instance::trace("main");
     ui::run();
 }

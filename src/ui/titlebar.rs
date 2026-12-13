@@ -47,18 +47,16 @@ impl Explorer {
         let key = self.places.icon_key(&tab.path);
         let icon = small_icon(cx, &key, true);
 
+        // The tab itself (background, inverted corners, open/close animation) clips nothing, so
+        // the corners show from the first frame; its content row clips and keeps its padding.
         let mut el = div()
             .id(("tab", id))
             .relative()
             .flex()
-            .items_center()
-            .gap(px(10.))
             .h(px(theme::TAB_H))
             .w(px(theme::TAB_W))
             .min_w(px(theme::TAB_MIN_W))
             .flex_shrink(1.)
-            .pl(px(9.))
-            .pr(px(9.))
             .rounded_t(px(8.))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.switch_tab(id, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _: &MouseDownEvent, window, cx| this.close_tab(id, window, cx)))
@@ -90,7 +88,16 @@ impl Explorer {
         } else {
             el = el.text_color(theme::tab_text()).hover(|s| s.bg(theme::tab_hover_bg()).text_color(theme::tab_text_hover()));
         }
-        let el = el.child(match icon {
+        let content = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(10.))
+            .pl(px(9.))
+            .pr(px(9.))
+            .overflow_hidden()
+            .child(match icon {
             Some(image) => img(image).size(px(16.)).flex_none().into_any_element(),
             None => div().size(px(16.)).flex_none().into_any_element(),
         })
@@ -122,14 +129,14 @@ impl Explorer {
                 .on_click(cx.listener(move |this, _, window, cx| this.close_tab(id, window, cx)))
                 .child(svg().path(assets::TAB_CLOSE).size(px(11.)).text_color(theme::c(0xefefef))),
         );
+        let el = el.child(content);
         if self.closing_tabs.contains(&id) {
             // win11-tab-close: 140 ms cubic-bezier(0.4, 0, 1, 1), shrink + fade + drop 5 px.
             let ease = anim::css_bezier(0.4, 0.0, 1.0, 1.0);
             return el
-                .overflow_hidden()
                 .with_animation(("tab-close", id), Animation::new(Duration::from_millis(140)), move |el, t| {
                     let k = 1.0 - ease(t);
-                    el.opacity(k).max_w(px(theme::TAB_W * k)).min_w(px(theme::TAB_MIN_W * k)).pl(px(11. * k)).pr(px(8. * k)).mt(px(10. * (1. - k)))
+                    el.opacity(k).max_w(px(theme::TAB_W * k)).min_w(px(theme::TAB_MIN_W * k)).mt(px(10. * (1. - k)))
                 })
                 .into_any_element();
         }
@@ -137,10 +144,9 @@ impl Explorer {
             // win11-tab-open: 210 ms fluent-out, grow from 0 and rise 7 px.
             let ease = anim::fluent_out();
             return el
-                .overflow_hidden()
                 .with_animation(("tab-open", seq as usize), Animation::new(Duration::from_millis(210)), move |el, t| {
                     let k = ease(t);
-                    el.opacity(k).max_w(px(theme::TAB_W * k)).min_w(px(theme::TAB_MIN_W * k)).pl(px(11. * k)).pr(px(8. * k)).mb(px(-7. * (1. - k)))
+                    el.opacity(k).max_w(px(theme::TAB_W * k)).min_w(px(theme::TAB_MIN_W * k)).mb(px(-7. * (1. - k)))
                 })
                 .into_any_element();
         }

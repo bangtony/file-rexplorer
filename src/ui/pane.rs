@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui::{div, img, prelude::*, px, Animation, AnimationExt, AnyElement, Context, ObjectFit, SharedString};
+use gpui::{div, img, prelude::*, px, Animation, AnimationExt, AnyElement, Context, ObjectFit, SharedString, Window};
 
 use super::theme;
 use super::anim;
@@ -134,8 +134,8 @@ impl Explorer {
                                 .text_size(px(13.))
                                 .line_height(px(18.))
                                 .text_color(theme::c(0xf0f0f0))
-                                .child(INFO_ICON.render(16., theme::c(0xc8c8c8).into(), theme::c(0xc8c8c8).into()))
-                                .child("Select a single file to get more information and share your cloud content."),
+                                .child(div().flex_none().child(INFO_ICON.render(16., theme::c(0xc8c8c8).into(), theme::c(0xc8c8c8).into())))
+                                .child(div().flex_1().min_w_0().child("Select a single file to get more information and share your cloud content.")),
                         ),
                     generation,
                 ))
@@ -365,9 +365,37 @@ impl Explorer {
         .detach();
     }
 
-    pub(super) fn render_pane(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// How far the pane's left edge currently is from its open place (its slide animation), so
+    /// the list scrollbar can ride along with it instead of jumping.
+    pub(super) fn pane_slide_offset(&self) -> f32 {
+        let Some(at) = self.pane_slide_at else { return 0.0 };
+        let closing = self.pane.is_none();
+        if closing && self.pane_closing.is_none() {
+            return 0.0;
+        }
+        let ms = at.elapsed().as_secs_f32() * 1000.0;
+        if closing {
+            let t = (ms / 170.0).clamp(0.0, 1.0);
+            PANE_W * anim::css_bezier(0.4, 0.0, 1.0, 1.0)(t)
+        } else {
+            let t = (ms / 260.0).clamp(0.0, 1.0);
+            PANE_W * (1.0 - anim::fluent_decelerate()(t))
+        }
+    }
+
+    pub(super) fn render_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let closing = self.pane.is_none();
         let mode = self.pane.or(self.pane_closing)?;
+        // The slide is computed here (not `with_animation`): a new animation id on close would
+        // reset the state of the content's own entrance animations and replay them (a flash).
+        if self.pane_slide_at.is_none() {
+            self.pane_slide_at = Some(std::time::Instant::now());
+        }
+        let offset = self.pane_slide_offset();
+        let duration = if closing { 170 } else { 260 };
+        if self.pane_slide_at.is_some_and(|at| at.elapsed().as_millis() < duration) {
+            window.request_animation_frame();
+        }
         let key = format!("{:?}|{}|{}|{:?}", mode, self.tab().id, self.tab().path, {
             let mut v: Vec<&String> = self.tab().selected.iter().collect();
             v.sort();
@@ -382,14 +410,12 @@ impl Explorer {
             PaneMode::Details => self.details_content(morph, cx),
             PaneMode::Preview => self.preview_content(morph, cx),
         };
-        let generation = self.pane_generation;
         Some(
             div()
                 .flex_none()
                 .w(px(PANE_W))
                 .h_full()
                 .overflow_hidden()
-                .bg(theme::c(0x191919))
                 .child(
                     div()
                         .id("details-pane")
@@ -403,11 +429,7 @@ impl Explorer {
                         .text_color(theme::c(0xffffff))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(content)
-                        .with_animation(
-                            ("dp-slide", generation),
-                            if closing { Animation::new(Duration::from_millis(170)).with_easing(anim::css_bezier(0.4, 0.0, 1.0, 1.0)) } else { Animation::new(Duration::from_millis(260)).with_easing(anim::fluent_decelerate()) },
-                            move |el, t| el.left(px(if closing { PANE_W * t } else { PANE_W * (1. - t) })),
-                        ),
+                        .left(px(offset)),
                 )
                 .into_any_element(),
         )

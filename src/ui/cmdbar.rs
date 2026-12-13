@@ -1,11 +1,11 @@
-use gpui::{div, prelude::*, px, AnimationExt, AnyElement, Context, Hsla, MouseDownEvent, Pixels, Point, SharedString, Window};
+use gpui::{div, point, prelude::*, px, AnimationExt, AnyElement, Context, Hsla, MouseDownEvent, Pixels, Point, SharedString, Window};
 
 use super::theme;
 use super::explorer::{Explorer, PaneMode};
 use super::icon::Icon;
 use super::icon_data as ic;
 use super::menu::{self, tracker, Entry, MenuStyle};
-use super::model::{Filter, ViewMode};
+use super::model::{ColId, Filter, ViewMode};
 use super::places::{Places, GALLERY, HOME, RECYCLE_BIN, THIS_PC};
 
 fn view_icon(view: ViewMode) -> &'static Icon {
@@ -37,8 +37,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let menu_open = self.menu.as_ref().and_then(|m| m.anchor.as_deref()) == Some(id);
-        // Windows 11 File Explorer command bar: fixed Fluent icon colours (not the system accent),
-        // 12 px labels, disabled = 35 % opacity.
+        // Windows 11 File Explorer command bar: Fluent icon colours, 12 px labels, disabled = 35 % opacity.
         let light = theme::is_light();
         let base: Hsla = gpui::rgb(match (light, enabled) {
             (false, true) => 0xe0dfdf,
@@ -54,13 +53,16 @@ impl Explorer {
             (true, false) => 0xb2b2b2,
         })
         .into();
-        let accent: Hsla = gpui::rgb(match (light, enabled) {
-            (false, true) => 0x4cc2ff,
-            (false, false) => 0x2b5469,
-            (true, true) => 0x005fb8,
-            (true, false) => 0xa6c6ea,
-        })
-        .into();
+        // Coloured glyph parts follow the Windows accent (AccentLight2 on dark, AccentDark1 on
+        // light, like the selection); disabled ones are that accent faded into the bar (~33 %).
+        let fg = self.accent_light;
+        let accent: Hsla = if enabled {
+            fg.into()
+        } else {
+            let bg = gpui::Rgba::from(theme::pick(0x191919, 0xf9f9f9));
+            let mix = |a: f32, b: f32| b + (a - b) * 0.33;
+            gpui::Rgba { r: mix(fg.r, bg.r), g: mix(fg.g, bg.g), b: mix(fg.b, bg.b), a: 1. }.into()
+        };
         let mut el = div()
             .id(id)
             .relative()
@@ -125,7 +127,7 @@ impl Explorer {
             self.cmd_button("cmd-copy-path", &ic::CMD_COPY_PATH, 16., None, false, has_sel, false, |this, _, cx| this.copy_path(cx), cx),
             self.cmd_button("cmd-delete", &ic::CMD_DELETE, 16., None, false, can_modify || (in_bin && has_sel), false, |this, _, cx| this.delete_selection(false, cx), cx),
             Self::sep(),
-            self.cmd_button("cmd-sort", &ic::CMD_SORT, 16., Some("Sort"), true, path != HOME, false, |this, _, cx| this.open_sort_menu(cx), cx),
+            self.cmd_button("cmd-sort", &ic::CMD_SORT, 16., Some("Sort"), true, path != HOME, false, |this, window, cx| this.open_sort_menu(window, cx), cx),
             self.cmd_button("cmd-view", view_ic, if view_ic.name == "view_btn_tiles" { 16. } else { 20. }, Some("View"), true, true, false, |this, _, cx| this.open_view_menu(cx), cx),
         ];
         let mut group = div().flex().items_center().gap(px(8.)).children(left);
@@ -163,6 +165,7 @@ impl Explorer {
         if self.pane == Some(mode) {
             self.pane_closing = self.pane.take();
             self.pane_generation += 1;
+            self.pane_slide_at = Some(std::time::Instant::now());
             let generation = self.pane_generation;
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(170)).await;
@@ -179,6 +182,7 @@ impl Explorer {
             self.pane_closing = None;
             if !was_open {
                 self.pane_generation += 1;
+                self.pane_slide_at = Some(std::time::Instant::now());
             }
         }
         cx.notify();
@@ -233,22 +237,37 @@ impl Explorer {
         }
     }
 
+    /// File Explorer's sort/group candidates: the folder's columns in order, then the standard
+    /// extra properties (Date created, Authors, Categories, Tags, Title) not already shown.
+    pub(super) fn sort_candidates(&self) -> Vec<ColId> {
+        let mut v = self.columns.clone();
+        for c in super::model::quick_columns(self.tab().path == RECYCLE_BIN) {
+            if !v.contains(&c) {
+                v.push(c);
+            }
+        }
+        v
+    }
+
+    fn sort_item(&self, c: &ColId) -> Entry {
+        let c2 = c.clone();
+        menu::item(self.column_title(c), move |this, _, cx| {
+            this.tab_mut().sort = c2.clone();
+            this.ensure_props_all(cx);
+            this.resort(cx);
+        })
+        .radio(self.tab().sort == *c)
+        .entry()
+    }
+
+    /// Like File Explorer: the first three columns, "More" with the rest, then the direction.
     pub(super) fn sort_entries_menu(&self) -> Vec<Entry> {
         let tab = self.tab();
-        let mut v: Vec<Entry> = self
-            .columns
-            .iter()
-            .map(|c| {
-                let c2 = c.clone();
-                menu::item(self.column_title(c), move |this, _, cx| {
-                    this.tab_mut().sort = c2.clone();
-                    this.ensure_props_all(cx);
-                    this.resort(cx);
-                })
-                .radio(tab.sort == *c)
-                .entry()
-            })
-            .collect();
+        let cands = self.sort_candidates();
+        let mut v: Vec<Entry> = cands.iter().take(3).map(|c| self.sort_item(c)).collect();
+        if cands.len() > 3 {
+            v.push(menu::submenu("More", cands[3..].iter().map(|c| self.sort_item(c)).collect()).entry());
+        }
         v.push(Entry::Sep);
         v.push(menu::item("Ascending", |this, _, cx| {
             this.tab_mut().asc = true;
@@ -265,34 +284,48 @@ impl Explorer {
         v
     }
 
+    /// Every candidate property, then "(None)" last, like File Explorer.
     pub(super) fn group_entries_menu(&self) -> Vec<Entry> {
         let tab = self.tab();
-        let mut v = vec![menu::item("(None)", |this, _, cx| {
-            this.tab_mut().group_by = None;
-            this.resort(cx);
-        })
-        .radio(tab.group_by.is_none())
-        .entry()];
-        for c in &self.columns {
+        let mut v: Vec<Entry> = Vec::new();
+        for c in self.sort_candidates() {
             let c2 = c.clone();
-            v.push(menu::item(self.column_title(c), move |this, _, cx| {
+            v.push(menu::item(self.column_title(&c), move |this, _, cx| {
                 let tab = this.tab_mut();
                 tab.group_by = Some(c2.clone());
                 tab.collapsed.clear();
                 this.ensure_props_all(cx);
                 this.resort(cx);
             })
-            .radio(tab.group_by.as_ref() == Some(c))
+            .radio(tab.group_by.as_ref() == Some(&c))
             .entry());
         }
+        v.push(menu::item("(None)", |this, _, cx| {
+            this.tab_mut().group_by = None;
+            this.resort(cx);
+        })
+        .radio(tab.group_by.is_none())
+        .entry());
         v
     }
 
-    fn open_sort_menu(&mut self, cx: &mut Context<Self>) {
+    fn open_sort_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut entries = self.sort_entries_menu();
         entries.push(Entry::Sep);
         entries.push(menu::submenu("Group by", self.group_entries_menu()).entry());
-        self.open_menu_below(MenuStyle::Plain, entries, "cmd-sort", cx);
+        // File Explorer centers the flyout under the button: its width is the widest row
+        // (8 + 14 dot + 16 + label [+ 14 + chevron] + 12) plus padding and border.
+        let width = entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item(it) => Some(self.measure_text(window, &it.label, 13.) + if it.submenu.is_some() { 21. } else { 0. }),
+                Entry::Sep => None,
+            })
+            .fold(0f32, f32::max)
+            + 8. + 14. + 16. + 12. + 10.;
+        let b = self.bounds.borrow().get("cmd-sort").copied();
+        let origin = b.map(|b| point(b.center().x - px(width / 2.), b.bottom() + px(11.))).unwrap_or_default();
+        self.open_menu(MenuStyle::Sort, entries, origin, Some("cmd-sort"), cx);
     }
 
     pub(super) fn set_view(&mut self, view: ViewMode, cx: &mut Context<Self>) {
@@ -715,7 +748,7 @@ impl Explorer {
                 let _ = crate::win32::shell::open_properties(hwnd, &target);
             }
             Ok("quick_access_changed") => {
-                self.places = std::rc::Rc::new(Places::load());
+                self.places = std::rc::Rc::new(Places::load_fresh());
                 super::sync_jumplist(crate::win32::context_menu::get_quick_access_items());
                 self.refresh(cx);
             }

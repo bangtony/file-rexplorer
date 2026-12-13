@@ -269,17 +269,6 @@ impl TextInput {
         self.is_selecting = false;
     }
 
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
-        }
-    }
-
     fn show_character_palette(
         &mut self,
         _: &ShowCharacterPalette,
@@ -336,14 +325,15 @@ impl TextInput {
         else {
             return 0;
         };
+        // One line: only x counts (also past the edges, where dragging scrolls the hidden text in).
+        if !self.wrap {
+            return line.closest_index_for_x((position.x - bounds.left() + self.scroll_x).max(Pixels::ZERO));
+        }
         if position.y < bounds.top() {
             return 0;
         }
         if position.y > bounds.bottom() {
             return self.content.len();
-        }
-        if !self.wrap {
-            return line.closest_index_for_x(position.x - bounds.left() + self.scroll_x);
         }
         let row = (((position.y - bounds.top()) / self.line_h).floor().max(0.) as usize).min(self.line_starts.len() - 1);
         let start = self.line_starts[row];
@@ -841,6 +831,21 @@ impl Element for TextElement {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
         });
+        // A drag selection keeps following the pointer outside the box (like a Win32 edit control);
+        // the element's own move listener only fires while the pointer is over it.
+        let input = self.input.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase != gpui::DispatchPhase::Bubble || !input.read(cx).is_selecting {
+                return;
+            }
+            input.update(cx, |input, cx| {
+                if e.dragging() {
+                    input.select_to(input.index_for_mouse_position(e.position), window, cx);
+                } else {
+                    input.is_selecting = false;
+                }
+            });
+        });
     }
 }
 
@@ -872,7 +877,6 @@ impl Render for TextInput {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(div().w_full().overflow_hidden().child(TextElement { input: cx.entity() }))
     }
 }

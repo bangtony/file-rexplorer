@@ -33,6 +33,9 @@ use crate::graphics::{GraphicsRenderer, GraphicsSession};
 use crate::*;
 use gpui::*;
 
+/// Timer that shows a new window if its first frame never arrives.
+pub(crate) const SHOW_FALLBACK_TIMER_ID: usize = 0x5245_5853;
+
 pub(crate) struct WindowsWindow {
     inner: Rc<WindowsWindowInner>,
 }
@@ -88,6 +91,9 @@ pub struct WindowsWindowState {
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
+    /// File Rexplorer: a new window stays hidden until its first frame is presented, so it
+    /// never shows an empty (black) client area; this is the placement to show it with.
+    pub(crate) pending_show: Cell<Option<WINDOWPLACEMENT>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
@@ -190,6 +196,7 @@ impl WindowsWindowState {
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
+            pending_show: Cell::new(None),
             hwnd,
             draw_coordinator,
             direct_manipulation,
@@ -371,6 +378,16 @@ impl WindowsWindowInner {
                 .log_err();
             })
             .detach();
+    }
+
+    /// Shows a new window once it has content (or when the fallback timer fires).
+    pub(crate) fn show_pending(&self) {
+        if let Some(placement) = self.state.pending_show.take() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), SHOW_FALLBACK_TIMER_ID);
+                SetWindowPlacement(self.hwnd, &placement).log_err();
+            }
+        }
     }
 
     fn set_window_placement(self: &Rc<Self>) -> Result<()> {
@@ -592,7 +609,16 @@ impl WindowsWindow {
             if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
-            unsafe { SetWindowPlacement(hwnd, &placement)? };
+            // Placed but hidden; the first presented frame shows it (see `pending_show`). A
+            // forced draw is queued right away, and a timer shows it anyway if no frame comes.
+            let mut hidden = placement;
+            hidden.showCmd = SW_HIDE.0 as u32;
+            unsafe {
+                SetWindowPlacement(hwnd, &hidden)?;
+                this.state.pending_show.set(Some(placement));
+                PostMessageW(Some(hwnd), WM_GPUI_FORCE_UPDATE_WINDOW, WPARAM(this.validation_number), LPARAM(0)).log_err();
+                SetTimer(Some(hwnd), SHOW_FALLBACK_TIMER_ID, 400, None);
+            }
         } else {
             this.state.initial_placement.set(Some(WindowOpenStatus {
                 placement,
@@ -1062,11 +1088,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
+        let drawn = self
+            .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
+            .log_err()
+            .is_some();
+        if drawn {
+            self.inner.show_pending();
+        }
     }
 
     #[cfg(feature = "test-support")]

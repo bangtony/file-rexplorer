@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "file-rexplorer"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "futures",
  "gpui",
@@ -1832,8 +1832,6 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447"
 dependencies = [
  "anyhow",
  "etagere",
@@ -3952,6 +3950,14 @@ dependencies = [
  "tiny-skia",
  "usvg",
  "zune-jpeg",
+]
+
+[[package]]
+name = "rexplorer_dialogs"
+version = "0.1.2"
+dependencies = [
+ "windows 0.58.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]

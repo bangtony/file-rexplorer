@@ -15,6 +15,8 @@ use super::explorer::Explorer;
 use super::icon::Icon;
 use super::icon_data;
 
+const MENU_CLOSE_MS: u64 = 120;
+
 pub type Action = Rc<dyn Fn(&mut Explorer, &mut Window, &mut Context<Explorer>)>;
 pub type BoundsMap = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
 
@@ -24,6 +26,9 @@ pub enum MenuStyle {
     Command,
     Classic,
     Crumb,
+    /// The command bar's Sort flyout (Windows 11 File Explorer): content-wide, 28 px items on a
+    /// 32 px pitch, 5 px dots, edge-to-edge separators, centered under the button.
+    Sort,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,6 +106,14 @@ impl MenuItem {
     }
 }
 
+/// A menu playing its close animation: drawn without trackers or listeners.
+pub struct ClosingMenu {
+    pub menu: OpenMenu,
+    pub sub_origin: Option<Point<Pixels>>,
+    pub generation: usize,
+}
+
+#[derive(Clone)]
 pub struct OpenMenu {
     pub style: MenuStyle,
     pub entries: Vec<Entry>,
@@ -141,6 +154,7 @@ fn metrics_dark(style: MenuStyle) -> Metrics {
         MenuStyle::Plain => Metrics { min_w: 232., pad_x: 5., pad_y: 5., item_h: 32., gap: 2., font: 12.5, bg: 0x2b2b2b, border: 0x424242, radius: 8., hover: 0x3b3b3b, disabled: 0x636363 },
         MenuStyle::Crumb => Metrics { min_w: 112., pad_x: 5., pad_y: 5., item_h: 34., gap: 2., font: 13.5, bg: 0x2b2b2b, border: 0x424242, radius: 8., hover: 0x3b3b3b, disabled: 0x636363 },
         MenuStyle::Command => Metrics { min_w: 184., pad_x: 4., pad_y: 4., item_h: 34., gap: 2., font: 14., bg: 0x2c2c2c, border: 0x3f3f3f, radius: 8., hover: 0x3b3b3b, disabled: 0x707070 },
+        MenuStyle::Sort => Metrics { min_w: 0., pad_x: 4., pad_y: 3., item_h: 28., gap: 4., font: 13., bg: 0x2c2c2c, border: 0x3f3f3f, radius: 8., hover: 0x383838, disabled: 0x707070 },
         MenuStyle::Classic => Metrics { min_w: 240., pad_x: 0., pad_y: 5., item_h: 22., gap: 0., font: 12., bg: 0x2b2b2b, border: 0x3e3e3e, radius: 6., hover: 0x414141, disabled: 0x787878 },
     }
 }
@@ -171,8 +185,39 @@ impl Explorer {
     }
 
     pub(super) fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
-            cx.notify();
+        let Some(menu) = self.menu.take() else { return };
+        // Native flyouts fade out quickly; keep the closed menu on screen for that long.
+        let sub_origin = self.sub_origin(&menu);
+        self.menu_generation += 1;
+        let generation = self.menu_generation;
+        self.menu_closing = Some(ClosingMenu { menu, sub_origin, generation });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(MENU_CLOSE_MS)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.menu_closing.as_ref().is_some_and(|c| c.generation == generation) {
+                    this.menu_closing = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn sub_origin(&self, menu: &OpenMenu) -> Option<Point<Pixels>> {
+        let i = menu.sub?;
+        let map = self.bounds.borrow();
+        let (ib, rb) = (map.get(&format!("menu-item-{i}"))?, map.get("menu-root")?);
+        let lift = if menu.style == MenuStyle::Sort { 4. } else { 5. };
+        Some(point(rb.right() - px(2.), ib.top() - px(lift)))
+    }
+
+    /// The menu being drawn: the closing one while `render_closing` is set.
+    fn shown_menu(&self) -> Option<&OpenMenu> {
+        if self.menu_render_closing {
+            self.menu_closing.as_ref().map(|c| &c.menu)
+        } else {
+            self.menu.as_ref()
         }
     }
 
@@ -189,10 +234,12 @@ impl Explorer {
             MenuIcon::Shell(path, is_dir) => super::icons::small_icon(cx, path, *is_dir).map(MenuIcon::Image).unwrap_or(MenuIcon::None),
             other => other.clone(),
         };
-        let open_sub = !sub_level && self.menu.as_ref().is_some_and(|o| o.sub == Some(index)) && it.submenu.is_some();
+        let live = !self.menu_render_closing;
+        let open_sub = !sub_level && self.shown_menu().is_some_and(|o| o.sub == Some(index)) && it.submenu.is_some();
         let mut left = div().flex().items_center().min_w_0().gap(px(match style {
             MenuStyle::Command => 10.,
             MenuStyle::Classic => 10.,
+            MenuStyle::Sort => 16.,
             _ => 12.,
         }));
         match style {
@@ -217,6 +264,12 @@ impl Explorer {
                 }
             }
             MenuStyle::Crumb => {}
+            MenuStyle::Sort => {
+                if has_marks {
+                    let dot = if it.mark == Mark::Radio(true) { div().size(px(5.)).rounded_full().bg(base).into_any_element() } else { div().into_any_element() };
+                    left = left.child(div().flex().flex_none().items_center().justify_center().w(px(14.)).child(dot));
+                }
+            }
             MenuStyle::Plain | MenuStyle::Classic => {
                 let size = if style == MenuStyle::Classic { 16. } else { 18. };
                 let gutter = match (&resolved, it.mark) {
@@ -250,7 +303,7 @@ impl Explorer {
                 MenuStyle::Command => 18.,
                 MenuStyle::Classic => 10.,
                 MenuStyle::Crumb => 0.,
-                MenuStyle::Plain => 14.,
+                MenuStyle::Plain | MenuStyle::Sort => 14.,
             }))
             .h(px(m.item_h))
             .rounded(px(if style == MenuStyle::Classic { 3. } else { 4. }))
@@ -259,6 +312,7 @@ impl Explorer {
         row = match style {
             MenuStyle::Classic => row.mx(px(3.)).pl(px(7.)).pr(px(8.)),
             MenuStyle::Crumb => row.px(px(14.)),
+            MenuStyle::Sort => row.pl(px(8.)).pr(px(12.)),
             _ => row.pl(px(10.)).pr(px(12.)),
         };
         if it.bold && style == MenuStyle::Crumb {
@@ -269,6 +323,9 @@ impl Explorer {
         }
         if !it.disabled {
             row = row.hover(move |s| s.bg(rgb(m.hover)));
+        }
+        if !live {
+            return row.child(left).when_some(right, |r, el| r.child(el)).into_any_element();
         }
         if !sub_level {
             let has_sub = it.submenu.is_some() && !it.disabled;
@@ -310,7 +367,7 @@ impl Explorer {
             .flex()
             .flex_col()
             .gap(px(m.gap))
-            .min_w(px(if sub_level { match style { MenuStyle::Classic => 196., MenuStyle::Command => 184., _ => 205. } } else { m.min_w }))
+            .min_w(px(if sub_level { match style { MenuStyle::Classic => 196., MenuStyle::Command => 184., MenuStyle::Sort => 0., _ => 205. } } else { m.min_w }))
             .px(px(m.pad_x))
             .py(px(m.pad_y))
             .bg(rgb(m.bg))
@@ -318,13 +375,14 @@ impl Explorer {
             .border_color(rgb(m.border))
             .rounded(px(m.radius))
             .font_family(super::theme::FONT)
-            .occlude()
-            .child(tracker(&self.bounds, if sub_level { "menu-sub" } else { "menu-root" }))
-            .on_mouse_down_out(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+            .occlude();
+        if !self.menu_render_closing {
+            panel = panel.child(tracker(&self.bounds, if sub_level { "menu-sub" } else { "menu-root" })).on_mouse_down_out(cx.listener(|this, e: &MouseDownEvent, _, cx| {
                 if !this.menu_contains(e.position) {
                     this.close_menu(cx);
                 }
             }));
+        }
         if style == MenuStyle::Crumb {
             panel = panel.max_w(px(300.)).max_h(px(360.)).overflow_y_scroll();
         }
@@ -332,15 +390,27 @@ impl Explorer {
             panel = match entry {
                 Entry::Sep => panel.child(match style {
                     MenuStyle::Command => div().h(px(1.)).my(px(4.)).mx(px(-4.)).bg(theme::c(0x3e3e3e)),
+                    MenuStyle::Sort => div().h(px(1.)).my(px(-1.)).mx(px(-4.)).bg(theme::c(0x3d3d3d)),
                     MenuStyle::Classic => div().h(px(1.)).my(px(3.)).mx(px(6.)).bg(theme::c(0x3e3e3e)),
                     _ => div().h(px(1.)).my(px(4.)).mx(px(6.)).bg(theme::c(0x3e3e3e)),
                 }),
                 Entry::Item(it) => panel.child(self.render_menu_item(style, it, i, sub_level, has_marks, has_icons, accent, cx)),
             };
         }
-        let (dx, dy) = if sub_level { (-8., 0.) } else { (0., -10.) };
-        let easing = anim::fluent_decelerate();
-        let duration = if sub_level { 140 } else { 165 };
+        // Right-click (classic Win32) menus only fade in, like the native shell context menu.
+        let classic = style == MenuStyle::Classic;
+        let (dx, dy) = if classic { (0., 0.) } else if sub_level { (-8., 0.) } else { (0., -10.) };
+        let easing = if classic { anim::css_bezier(0.0, 0.0, 0.58, 1.0) } else { anim::css_bezier(0.1, 0.9, 0.2, 1.0) };
+        let duration = if classic { 150 } else if sub_level { 140 } else { 165 };
+        if self.menu_render_closing {
+            return panel
+                .with_animation(
+                    (if sub_level { "menu-sub-close" } else { "menu-close" }, generation),
+                    Animation::new(Duration::from_millis(MENU_CLOSE_MS)).with_easing(anim::css_bezier(0.4, 0.0, 1.0, 1.0)),
+                    |el, t| el.opacity(1. - t),
+                )
+                .into_any_element();
+        }
         panel
             .with_animation(
                 (if sub_level { "menu-sub-anim" } else { "menu-anim" }, generation),
@@ -351,6 +421,34 @@ impl Explorer {
     }
 
     pub(super) fn render_menus(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let closing = self.render_closing_menu(cx);
+        let live = self.render_live_menu(cx);
+        match (closing, live) {
+            (None, None) => None,
+            (c, l) => Some(div().when_some(c, |d, c| d.child(c)).when_some(l, |d, l| d.child(l)).into_any_element()),
+        }
+    }
+
+    fn render_closing_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let closing = self.menu_closing.as_ref()?;
+        let (style, origin, generation, sub_origin) = (closing.menu.style, closing.menu.origin, closing.generation, closing.sub_origin);
+        let entries = closing.menu.entries.clone();
+        let sub = closing.menu.sub.and_then(|i| match entries.get(i) {
+            Some(Entry::Item(it)) => it.submenu.clone(),
+            _ => None,
+        });
+        self.menu_render_closing = true;
+        let root = self.render_menu_panel(style, &entries, false, generation, cx);
+        let sub_panel = sub.zip(sub_origin).map(|(e, o)| (self.render_menu_panel(style, &e, true, generation, cx), o));
+        self.menu_render_closing = false;
+        let mut layer = div().child(deferred(anchored().position(origin).snap_to_window_with_margin(px(8.)).child(root)).with_priority(1));
+        if let Some((panel, o)) = sub_panel {
+            layer = layer.child(deferred(anchored().position(o).snap_to_window_with_margin(px(6.)).child(panel)).with_priority(1));
+        }
+        Some(layer.into_any_element())
+    }
+
+    fn render_live_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let style = menu.style;
         let origin = menu.origin;
@@ -363,10 +461,7 @@ impl Explorer {
         let root = self.render_menu_panel(style, &entries, false, generation, cx);
         let mut layer = div().child(deferred(anchored().position(origin).snap_to_window_with_margin(px(8.)).child(root)).with_priority(2));
         if let Some((i, sub_entries)) = sub {
-            let item_bounds = self.bounds.borrow().get(&format!("menu-item-{i}")).copied();
-            let root_bounds = self.bounds.borrow().get("menu-root").copied();
-            if let (Some(ib), Some(rb)) = (item_bounds, root_bounds) {
-                let sub_origin = point(rb.right() - px(2.), ib.top() - px(5.));
+            if let Some(sub_origin) = self.sub_origin(self.menu.as_ref()?) {
                 let panel = self.render_menu_panel(style, &sub_entries, true, generation * 1000 + i, cx);
                 layer = layer.child(deferred(anchored().position(sub_origin).snap_to_window_with_margin(px(6.)).child(panel)).with_priority(3));
             }

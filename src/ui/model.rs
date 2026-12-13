@@ -444,6 +444,7 @@ impl TabState {
             .all_entries
             .iter()
             .filter(|e| filter.matches(e))
+            .filter(|e| super::picker::visible(e))
             .filter(|e| cf.as_ref().is_none_or(|(col, value)| group_label(col, e, props) == *value))
             .cloned()
             .collect();

@@ -16,13 +16,24 @@ pub struct ChooseItem {
     pub width: f32,
 }
 
+const DIALOG_CLOSE_MS: u64 = 150;
+
 pub enum Dialog {
     ChooseDetails { items: Vec<ChooseItem>, sel: usize, width: Entity<TextInput> },
-    Options { pending: String, theme: String },
+    /// `fm` / `dlg`: default file manager and Open/Save dialogs (chosen), `fm0` / `dlg0`: as
+    /// registered when the dialog opened.
+    Options { pending: String, theme: String, anims: bool, fm: bool, dlg: bool, fm0: bool, dlg0: bool },
+    /// "Update available" prompt (its state lives in the `update::Updater` global).
+    Update,
 }
 
 const START_PAGES: [&str; 2] = [super::places::HOME, super::places::THIS_PC];
 const THEMES: [&str; 3] = ["Use system setting", "Dark", "Light"];
+
+/// Entrance animations of folder contents (rows, cards, drives) on navigation. On by default.
+pub fn folder_animations() -> bool {
+    super::prefs::bool("folderAnimations", true)
+}
 
 fn current_theme() -> String {
     match super::prefs::raw("theme").as_deref() {
@@ -32,7 +43,8 @@ fn current_theme() -> String {
     }
 }
 
-pub fn dialog_button(id: &'static str, label: &'static str, accent: Option<gpui::Rgba>, enabled: bool) -> gpui::Stateful<gpui::Div> {
+pub fn dialog_button(id: &'static str, label: impl Into<gpui::SharedString>, accent: Option<gpui::Rgba>, enabled: bool) -> gpui::Stateful<gpui::Div> {
+    let label: gpui::SharedString = label.into();
     let el = div()
         .id(id)
         .flex()
@@ -101,6 +113,7 @@ impl Explorer {
         })
         .detach();
         self.close_menu(cx);
+        self.dialog_closing = None;
         self.dialog = Some(Dialog::ChooseDetails { items, sel: 0, width });
         self.dialog_generation += 1;
         window.focus(&self.dialog_focus, cx);
@@ -108,21 +121,41 @@ impl Explorer {
     }
 
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialog = None;
+        self.begin_dialog_close(cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
+    /// Moves the open dialog to `dialog_closing`, where it fades out (like a WinUI ContentDialog).
+    fn begin_dialog_close(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.take() else { return };
+        self.dialog_closing = Some(dialog);
+        self.dialog_generation += 1;
+        let generation = self.dialog_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(DIALOG_CLOSE_MS)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.dialog_generation == generation && this.dialog_closing.is_some() {
+                    this.dialog_closing = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn commit_choose_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Dialog::ChooseDetails { items, .. }) = self.dialog.take() else { return };
-        let order: Vec<ColId> = items.iter().filter(|i| i.checked).map(|i| i.col.clone()).collect();
-        for it in &items {
-            if it.checked {
-                self.col_widths.insert(it.col.clone(), it.width.round().clamp(30., 1000.));
+        let Some(Dialog::ChooseDetails { items, .. }) = self.dialog.as_ref() else { return };
+        let items: Vec<(ColId, bool, f32)> = items.iter().map(|i| (i.col.clone(), i.checked, i.width)).collect();
+        self.begin_dialog_close(cx);
+        let order: Vec<ColId> = items.iter().filter(|i| i.1).map(|i| i.0.clone()).collect();
+        for (col, checked, width) in &items {
+            if *checked {
+                self.col_widths.insert(col.clone(), width.round().clamp(30., 1000.));
             }
         }
         self.columns = order;
-        if !self.columns.contains(&self.tabs[self.active].sort) {
+        if !self.sort_candidates().contains(&self.tabs[self.active].sort) {
             let tab = self.tab_mut();
             tab.sort = ColId::Name;
             tab.asc = true;
@@ -174,14 +207,35 @@ impl Explorer {
         }
         self.close_menu(cx);
         self.hide_tip(cx);
-        self.dialog = Some(Dialog::Options { pending: super::start_page(), theme: current_theme() });
+        let fm0 = crate::win32::integration::default_manager_enabled();
+        let dlg0 = crate::win32::integration::dialogs_enabled();
+        self.dialog_closing = None;
+        self.dialog = Some(Dialog::Options { pending: super::start_page(), theme: current_theme(), anims: folder_animations(), fm: fm0, dlg: dlg0, fm0, dlg0 });
         self.dialog_generation += 1;
         window.focus(&self.dialog_focus, cx);
         cx.notify();
     }
 
     fn apply_options(&mut self, cx: &mut Context<Self>) {
-        if let Some(Dialog::Options { pending, theme }) = self.dialog.as_ref() {
+        let mut error = None;
+        if let Some(Dialog::Options { pending, theme, anims, fm, dlg, fm0, dlg0 }) = self.dialog.as_mut() {
+            if *anims != folder_animations() {
+                super::prefs::set_json("folderAnimations", &serde_json::Value::Bool(*anims));
+            }
+            if *fm != *fm0 {
+                match crate::win32::integration::set_default_manager(*fm) {
+                    Ok(()) => *fm0 = *fm,
+                    Err(e) => error = Some(e),
+                }
+            }
+            if *dlg != *dlg0 {
+                match crate::win32::integration::set_dialogs(*dlg) {
+                    Ok(()) => *dlg0 = *dlg,
+                    Err(e) => error = Some(e),
+                }
+            }
+            let (pending, theme) = (pending.clone(), theme.clone());
+            let (pending, theme) = (&pending, &theme);
             if START_PAGES.contains(&pending.as_str()) {
                 super::prefs::set_raw("startPage", pending.clone());
             }
@@ -198,11 +252,14 @@ impl Explorer {
                 cx.refresh_windows();
             }
         }
+        if let Some(e) = error {
+            self.show_toast(e, cx);
+        }
         cx.notify();
     }
 
     fn options_combo_menu(&mut self, which: &'static str, cx: &mut Context<Self>) {
-        let Some(Dialog::Options { pending, theme }) = self.dialog.as_ref() else { return };
+        let Some(Dialog::Options { pending, theme, .. }) = self.dialog.as_ref() else { return };
         let (choices, current): (&[&str], String) = if which == "opt-theme" { (&THEMES, theme.clone()) } else { (&START_PAGES, pending.clone()) };
         let entries = choices
             .iter()
@@ -210,7 +267,7 @@ impl Explorer {
                 let checked = current == *value;
                 let value = value.to_string();
                 super::menu::item(value.clone(), move |this, _, cx| {
-                    if let Some(Dialog::Options { pending, theme }) = this.dialog.as_mut() {
+                    if let Some(Dialog::Options { pending, theme, .. }) = this.dialog.as_mut() {
                         if which == "opt-theme" {
                             *theme = value.clone();
                         } else {
@@ -261,7 +318,54 @@ impl Explorer {
             .into_any_element()
     }
 
-    fn options_card(label: &'static str, desc: &'static str, combo: AnyElement) -> impl IntoElement {
+    /// Windows 11 toggle switch ("On"/"Off" label, 40×20 pill).
+    fn options_toggle(&mut self, id: &'static str, on: bool, cx: &mut Context<Self>) -> AnyElement {
+        let accent = self.accent_light;
+        let pill = div()
+            .relative()
+            .flex_none()
+            .w(px(40.))
+            .h(px(20.))
+            .rounded(px(10.))
+            .border_1()
+            .when(on, |el| el.bg(accent).border_color(accent))
+            .when(!on, |el| el.bg(theme::pick(0x272727, 0xf6f6f6)).border_color(theme::c(0xcfcfcf)))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .left(px(if on { 23. } else { 4. }))
+                    .size(px(10.))
+                    .rounded(px(5.))
+                    .bg(if on { theme::c(0x000000) } else { theme::c(0xcfcfcf) }),
+            );
+        div()
+            .id(id)
+            .cursor_pointer()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(12.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.close_menu(cx);
+                if let Some(Dialog::Options { anims, fm, dlg, .. }) = this.dialog.as_mut() {
+                    let flag = match id {
+                        "opt-default-fm" => fm,
+                        "opt-dialogs" => dlg,
+                        _ => anims,
+                    };
+                    *flag = !*flag;
+                }
+                cx.notify();
+            }))
+            .child(div().text_size(px(14.)).child(if on { "On" } else { "Off" }))
+            .child(pill)
+            .into_any_element()
+    }
+
+    fn options_card(label: impl Into<gpui::SharedString>, desc: impl Into<gpui::SharedString>, combo: AnyElement) -> impl IntoElement {
+        let (label, desc): (gpui::SharedString, gpui::SharedString) = (label.into(), desc.into());
         div()
             .flex()
             .items_center()
@@ -280,6 +384,7 @@ impl Explorer {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w_0()
                     .child(div().line_height(px(20.)).child(label))
                     .child(div().text_size(px(12.)).line_height(px(16.)).text_color(theme::c(0xcfcfcf)).child(desc)),
             )
@@ -287,6 +392,14 @@ impl Explorer {
     }
 
     pub(super) fn dialog_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(self.dialog, Some(Dialog::Update)) {
+            match key {
+                "escape" => self.update_later(window, cx),
+                "enter" => super::update::install(cx),
+                _ => return false,
+            }
+            return true;
+        }
         if matches!(self.dialog, Some(Dialog::Options { .. })) {
             match key {
                 "escape" if self.menu.is_some() => self.close_menu(cx),
@@ -454,15 +567,23 @@ impl Explorer {
     }
 
     fn render_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Dialog::Options { pending, theme: theme_choice }) = self.dialog.as_ref() else { return div().into_any_element() };
-        let (pending, theme_choice) = (pending.clone(), theme_choice.clone());
+        let Some(Dialog::Options { pending, theme: theme_choice, anims, fm, dlg, fm0, dlg0 }) = self.dialog.as_ref() else { return div().into_any_element() };
+        let (pending, theme_choice, anims, fm, dlg, fm0, dlg0) = (pending.clone(), theme_choice.clone(), *anims, *fm, *dlg, *fm0, *dlg0);
         let saved = super::start_page();
         let accent = self.accent_light;
         let start_combo = self.options_combo("opt-start-page", pending.clone(), cx);
         let theme_combo = self.options_combo("opt-theme", theme_choice.clone(), cx);
+        let anims_toggle = self.options_toggle("opt-anims", anims, cx);
+        let fm_toggle = self.options_toggle("opt-default-fm", fm, cx);
+        let dlg_toggle = self.options_toggle("opt-dialogs", dlg, cx);
+        let (update_desc, update_control) = self.update_card(cx);
         let body = div()
+            .id("options-body")
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .px(px(24.))
             .pt(px(24.))
             .pb(px(22.))
@@ -470,8 +591,16 @@ impl Explorer {
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).mb(px(8.)).child("General"))
             .child(Self::options_card("Open File Rexplorer to", "Page shown in new windows and tabs", start_combo))
             .child(div().h(px(4.)))
-            .child(Self::options_card("App theme", "Dark, light, or follow Windows", theme_combo));
-        let can_apply = pending != saved || theme_choice != current_theme();
+            .child(Self::options_card("App theme", "Dark, light, or follow Windows", theme_combo))
+            .child(div().h(px(4.)))
+            .child(Self::options_card("Folder animations", "Files and folders appear with an animation", anims_toggle))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).mt(px(18.)).mb(px(8.)).child("Windows"))
+            .child(Self::options_card("Default file manager", "Folders, drives and Win+E open here", fm_toggle))
+            .child(div().h(px(4.)))
+            .child(Self::options_card("Open and Save dialogs", "Other apps pick files and folders here", dlg_toggle))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).mt(px(18.)).mb(px(8.)).child("Updates"))
+            .child(Self::options_card("File Rexplorer updates", update_desc, update_control));
+        let can_apply = pending != saved || theme_choice != current_theme() || anims != folder_animations() || fm != fm0 || dlg != dlg0;
         let footer = div()
             .flex()
             .items_center()
@@ -481,7 +610,7 @@ impl Explorer {
             .bg(theme::c(0x202020))
             .border_t_1()
             .border_color(theme::c(0x1c1c1c))
-            .child(div())
+            .child(div().text_size(px(12.)).text_color(theme::c(0xa0a0a0)).child(format!("Version {}", crate::win32::update::current_version())))
             .child(
                 div()
                     .flex()
@@ -498,6 +627,7 @@ impl Explorer {
             .flex()
             .flex_col()
             .w(px(460.))
+            .max_h(gpui::relative(0.94))
             .bg(theme::pick(0x2b2b2b, 0xffffff))
             .border_1()
             .border_color(theme::c(0x3a3a3a))
@@ -515,10 +645,200 @@ impl Explorer {
             .into_any_element()
     }
 
+    /// Shows the "Update available" prompt here, unless this window already has a dialog open.
+    pub(super) fn open_update_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dialog.is_some() || super::picker::active() {
+            return false;
+        }
+        self.close_menu(cx);
+        self.hide_tip(cx);
+        self.dialog_closing = None;
+        self.dialog = Some(Dialog::Update);
+        self.dialog_generation += 1;
+        window.focus(&self.dialog_focus, cx);
+        cx.notify();
+        true
+    }
+
+    fn update_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if super::update::busy(&super::update::state(cx)) {
+            return;
+        }
+        super::update::snooze(super::update::LATER_MS);
+        self.close_dialog(window, cx);
+    }
+
+    /// WinUI ProgressBar: 1 px track with a 3 px rounded accent fill, `width` px wide.
+    fn progress_bar(&self, pct: u32, width: Option<f32>) -> gpui::Div {
+        let accent = self.accent_light;
+        let k = pct.min(100) as f32 / 100.0;
+        let bar = div().relative().h(px(3.)).flex().items_center();
+        let bar = match width {
+            Some(w) => bar.w(px(w)).flex_none(),
+            None => bar.w_full(),
+        };
+        bar.child(div().w_full().h(px(1.)).bg(theme::c(0x8a8a8a)))
+            .child(div().absolute().top_0().left_0().h(px(3.)).w(gpui::relative(k)).rounded(px(1.5)).bg(accent))
+    }
+
+    /// Compact progress for the Options card: bar + percentage.
+    fn update_progress(&self, pct: u32) -> AnyElement {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.))
+            .child(self.progress_bar(pct, Some(120.)))
+            .child(div().w(px(34.)).text_size(px(13.)).text_color(theme::c(0xcfcfcf)).child(format!("{pct}%")))
+            .into_any_element()
+    }
+
+    /// Options → Updates: status text and its control (Check for updates / Install / progress).
+    fn update_card(&mut self, cx: &mut Context<Self>) -> (String, AnyElement) {
+        use super::update::State;
+        let accent = self.accent_light;
+        let check = |label: &'static str, enabled: bool, cx: &mut Context<Self>| {
+            dialog_button("opt-update", label, None, enabled)
+                .flex_none()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(enabled, |el| el.on_click(cx.listener(|_, _, _, cx| super::update::check(cx, true))))
+                .into_any_element()
+        };
+        match super::update::state(cx) {
+            State::Idle => ("Get the latest version from GitHub".into(), check("Check for updates", true, cx)),
+            State::Checking => ("Checking for updates…".into(), check("Check for updates", false, cx)),
+            State::UpToDate => ("You're up to date".into(), check("Check for updates", true, cx)),
+            State::Failed(e) => (e, check("Check for updates", true, cx)),
+            State::Available(r) => (
+                format!("Version {} is available", r.version),
+                dialog_button("opt-update", "Install", Some(accent), true)
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_, _, _, cx| super::update::install(cx)))
+                    .into_any_element(),
+            ),
+            State::Downloading { version, pct } => (format!("Downloading version {version}…"), self.update_progress(pct)),
+            State::Installing { version } => (format!("Installing version {version}, File Rexplorer will restart"), self.update_progress(100)),
+        }
+    }
+
+    fn render_update(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use super::update::State;
+        let accent = self.accent_light;
+        let state = super::update::state(cx);
+        let current = crate::win32::update::current_version();
+        let panel = div()
+            .id("update-dialog")
+            .flex()
+            .flex_col()
+            .w(px(460.))
+            .bg(theme::pick(0x2b2b2b, 0xffffff))
+            .border_1()
+            .border_color(theme::c(0x3a3a3a))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .text_size(px(14.))
+            .text_color(theme::c(0xffffff))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let title = |t: &'static str| div().text_size(px(20.)).font_weight(gpui::FontWeight::SEMIBOLD).line_height(px(28.)).child(t);
+        // While it downloads / installs: no buttons, just what is happening and how far it got.
+        if let State::Downloading { .. } | State::Installing { .. } = &state {
+            let (line, pct) = match &state {
+                State::Downloading { version, pct } if *pct == 0 => (format!("Connecting to download {version}…"), 0),
+                State::Downloading { version, pct } => (format!("Downloading version {version}"), *pct),
+                State::Installing { version } => (format!("Installing version {version}"), 100),
+                _ => unreachable!(),
+            };
+            return panel
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px(px(24.))
+                        .pt(px(24.))
+                        .pb(px(28.))
+                        .child(title("Updating File Rexplorer"))
+                        .child(
+                            div()
+                                .mt(px(16.))
+                                .flex()
+                                .justify_between()
+                                .items_center()
+                                .line_height(px(20.))
+                                .child(line)
+                                .child(div().text_color(theme::c(0xcfcfcf)).child(format!("{pct}%"))),
+                        )
+                        .child(div().mt(px(10.)).child(self.progress_bar(pct, None)))
+                        .child(div().mt(px(14.)).text_size(px(12.)).line_height(px(16.)).text_color(theme::c(0xa0a0a0)).child("File Rexplorer will close and open again when the update is installed.")),
+                )
+                .into_any_element();
+        }
+        let text = match &state {
+            State::Available(r) => format!("File Rexplorer {} is available. You have {current}. Install it now? File Rexplorer will close, update and open again.", r.version),
+            State::Failed(e) => format!("The update could not be installed. {e}"),
+            _ => "File Rexplorer is up to date.".into(),
+        };
+        let can_install = matches!(state, State::Available(_));
+        let body = div()
+            .flex()
+            .flex_col()
+            .px(px(24.))
+            .pt(px(24.))
+            .pb(px(24.))
+            .child(title(if matches!(state, State::Failed(_)) { "Update failed" } else { "Update available" }).mb(px(12.)))
+            .child(div().line_height(px(20.)).child(text));
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .p(px(24.))
+            .bg(theme::c(0x202020))
+            .border_t_1()
+            .border_color(theme::c(0x1c1c1c))
+            .when(can_install, |el| el.child(dialog_button("upd-install", "Install", Some(accent), true).on_click(cx.listener(|_, _, _, cx| super::update::install(cx)))))
+            .child(dialog_button("upd-later", "Later", None, true).on_click(cx.listener(|this, _, window, cx| this.update_later(window, cx))))
+            .child(dialog_button("upd-cancel", "Cancel", None, true).on_click(cx.listener(|this, _, window, cx| {
+                super::update::snooze(super::update::CANCEL_MS);
+                this.close_dialog(window, cx);
+            })));
+        panel.child(body).child(footer).into_any_element()
+    }
+
     pub(super) fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.dialog.is_none() {
+            // Fade-out: draw the closed dialog once more, with a cover that takes all input.
+            self.dialog = self.dialog_closing.take();
+            let panel = match self.dialog.as_ref()? {
+                Dialog::ChooseDetails { .. } => self.render_choose_details(cx),
+                Dialog::Options { .. } => self.render_options(cx),
+                Dialog::Update => self.render_update(cx),
+            };
+            self.dialog_closing = self.dialog.take();
+            return Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme::ca(0x0000004d))
+                    .child(panel)
+                    .child(div().id("dialog-closing-cover").absolute().top_0().left_0().size_full().occlude())
+                    .with_animation(
+                        ("dialog-close", self.dialog_generation),
+                        Animation::new(Duration::from_millis(DIALOG_CLOSE_MS)).with_easing(anim::css_bezier(0.4, 0.0, 1.0, 1.0)),
+                        |el, t| el.opacity(1. - t),
+                    )
+                    .into_any_element(),
+            );
+        }
         let panel = match self.dialog.as_ref()? {
             Dialog::ChooseDetails { .. } => self.render_choose_details(cx),
             Dialog::Options { .. } => self.render_options(cx),
+            Dialog::Update => self.render_update(cx),
         };
         let generation = self.dialog_generation;
         Some(

@@ -170,6 +170,41 @@ pub fn favorites() -> Vec<Favorite> {
         .collect()
 }
 
+/// Last Quick access list from the shell (label, path), so a new window shows it without the
+/// ~25 ms shell enumeration; the live list replaces it as soon as the window is active.
+pub fn qa_cache() -> Option<Vec<(String, String)>> {
+    let Some(Value::Array(list)) = json("quickAccessCache") else { return None };
+    let items: Vec<(String, String)> = list
+        .iter()
+        .filter_map(|v| {
+            let pair = v.as_array()?;
+            Some((pair.first()?.as_str()?.to_string(), pair.get(1)?.as_str()?.to_string()))
+        })
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+pub fn save_qa_cache(items: &[(String, String)]) {
+    if items.is_empty() {
+        return;
+    }
+    set_json("quickAccessCache", &Value::Array(items.iter().map(|(l, p)| json!([l, p])).collect()));
+}
+
+/// Navigation-pane order of the pinned Quick access folders (drag to reorder), kept per path.
+pub fn apply_qa_order(items: Vec<(String, String)>) -> Vec<(String, String)> {
+    let Some(Value::Array(order)) = json("quickAccessOrder") else { return items };
+    let order: Vec<String> = order.iter().filter_map(|v| v.as_str().map(str::to_lowercase)).collect();
+    let rank = |p: &str| order.iter().position(|o| *o == p.to_lowercase()).unwrap_or(usize::MAX);
+    let mut items = items;
+    items.sort_by_key(|(_, p)| rank(p));
+    items
+}
+
+pub fn save_qa_order(items: &[(String, String)]) {
+    set_json("quickAccessOrder", &Value::Array(items.iter().map(|(_, p)| Value::String(p.clone())).collect()));
+}
+
 pub fn remove_favorite(path: &str) {
     let Some(Value::Array(list)) = json("favorites") else { return };
     let kept: Vec<Value> = list.into_iter().filter(|v| v.get("path").and_then(|p| p.as_str()) != Some(path)).collect();
@@ -230,7 +265,7 @@ impl Explorer {
         self.column_sets.insert(self.col_kind, old);
         self.columns = self.column_sets.remove(kind).unwrap_or_else(|| if kind == "recycle" { BIN_DEFAULT_COLUMNS.to_vec() } else { DEFAULT_COLUMNS.to_vec() });
         self.col_kind = kind;
-        let cols = self.columns.clone();
+        let cols = self.sort_candidates();
         let tab = self.tab_mut();
         if !cols.contains(&tab.sort) {
             tab.sort = ColId::Name;
