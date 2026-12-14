@@ -204,6 +204,8 @@ pub struct Explorer {
     /// A closed dialog playing its fade-out (drawn behind an input-blocking cover).
     pub(super) dialog_closing: Option<super::dialog::Dialog>,
     pub(super) pending_rename: Option<String>,
+    /// Selected and scrolled into view once the first folder has loaded ("/select,<path>").
+    pending_reveal: Option<String>,
     pub(super) rename_on_render: Option<String>,
     pub(super) rename: Option<super::interact::Rename>,
     pub(super) undo_stack: Option<super::interact::Undo>,
@@ -386,6 +388,7 @@ impl Explorer {
             dialog_generation: 0,
             dialog_closing: None,
             pending_rename: None,
+            pending_reveal: super::take_next_select(),
             rename_on_render: None,
             rename: None,
             undo_stack: None,
@@ -409,7 +412,7 @@ impl Explorer {
             accent,
             accent_light,
             compact: super::prefs::bool("compactView", true),
-            show_hidden: super::prefs::bool("showHidden", false),
+            show_hidden: super::prefs::bool("showHidden", crate::win32::fs::windows_show_hidden()),
             show_extensions: super::prefs::bool("showExtensions", true),
             load_counter: 0,
             splitter_drag: None,
@@ -658,6 +661,26 @@ impl Explorer {
         }
         if id == active_id {
             self.relayout();
+            if let Some(want) = self.pending_reveal.take() {
+                if let Some(ix) = self.tab().entries.iter().position(|e| e.path.eq_ignore_ascii_case(&want)) {
+                    let path = self.tab().entries[ix].path.clone();
+                    let tab = self.tab_mut();
+                    tab.selected.clear();
+                    tab.selected.insert(path);
+                    tab.cursor = Some(ix);
+                    tab.anchor = Some(ix);
+                    // Rows not rendered yet count as 0 px, so scroll by item index (a few rows of
+                    // context above), not by "reveal".
+                    let pos = tab.layout.iter().position(|v| match v {
+                        VItem::Row(i) => *i == ix,
+                        VItem::Cards(a, b) => (*a..*b).contains(&ix),
+                        VItem::Group(_) => false,
+                    });
+                    if let Some(pos) = pos {
+                        tab.list.scroll_to(gpui::ListOffset { item_ix: pos.saturating_sub(4), offset_in_item: gpui::px(0.) });
+                    }
+                }
+            }
             if let Some(path) = pending {
                 if let Some(ix) = self.tab().entries.iter().position(|e| e.path == path) {
                     let tab = self.tab_mut();

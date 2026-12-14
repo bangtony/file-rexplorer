@@ -947,6 +947,8 @@ impl Explorer {
             .flex()
             .justify_center()
             .w(px(17.))
+            // The 8 px arrow sits on the thumb's axis (x 5..13, like the 6 px thumb at 6..12).
+            .pl(px(1.))
             .h(px(17.))
             .group(group)
             .cursor_pointer()

@@ -35,8 +35,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, FindWindowExW, RegisterClassExW, SendMessageTimeoutW,
-    ASFW_ANY, HWND_MESSAGE, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSEXW,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, FindWindowExW, RegisterClassExW,
+    SendMessageTimeoutW, ASFW_ANY, HWND_MESSAGE, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA,
+    WNDCLASSEXW,
 };
 
 use crate::win32::fs::to_wide_null;
@@ -54,10 +55,45 @@ pub fn start_page() -> String {
     }
 }
 
+thread_local! {
+    /// The item the next window selects once its folder has loaded ("/select,<path>").
+    static NEXT_SELECT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn take_next_select() -> Option<String> {
+    NEXT_SELECT.with(|s| s.borrow_mut().take())
+}
+
+/// A folder, a virtual place, or a file / `/select,<path>` (explorer.exe syntax, used by
+/// "Open file location" in other apps): opens the parent folder with the item selected.
 fn initial_path(arg: Option<String>) -> String {
     let Some(p) = arg else { return start_page() };
-    let trimmed = p.trim().trim_matches('"').to_string();
-    if Places::is_virtual(&trimmed) || std::path::Path::new(&trimmed).is_dir() {
+    let mut text = p.trim().to_string();
+    let mut select = false;
+    loop {
+        let lower = text.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("/select,").map(|r| text[text.len() - r.len()..].to_string()) {
+            text = rest;
+            select = true;
+        } else if let Some(rest) = ["/n,", "/e,", "/root,"].iter().find_map(|pre| lower.strip_prefix(pre).map(|r| text[text.len() - r.len()..].to_string())) {
+            text = rest;
+        } else {
+            break;
+        }
+    }
+    let trimmed = text.trim().trim_matches('"').trim_end_matches(['\\', '/']).to_string();
+    let trimmed = if trimmed.len() == 2 && trimmed.ends_with(':') { format!("{trimmed}\\") } else { trimmed };
+    let path = std::path::Path::new(&trimmed);
+    if Places::is_virtual(&trimmed) || (path.is_dir() && !select) {
+        return trimmed;
+    }
+    if path.exists() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            NEXT_SELECT.with(|s| *s.borrow_mut() = Some(trimmed.clone()));
+            return parent.to_string_lossy().to_string();
+        }
+    }
+    if path.is_dir() {
         trimmed
     } else {
         start_page()
@@ -79,7 +115,7 @@ fn forward_to_running(path: &Option<String>) -> bool {
         let data = COPYDATASTRUCT { dwData: 1, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as *mut _ };
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let mut result = 0usize;
-        SendMessageTimeoutW(host, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut result)).0 != 0
+        SendMessageTimeoutW(host, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut result)).0 != 0 && result == 1
     }
 }
 
@@ -114,7 +150,10 @@ fn create_host() {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let _ = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), None, WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, hinstance, None);
+        if let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), None, WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, hinstance, None) {
+            // Allow WM_COPYDATA across elevation boundaries (e.g. elevated Win+R <-> normal Explorer).
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+        }
     }
 }
 

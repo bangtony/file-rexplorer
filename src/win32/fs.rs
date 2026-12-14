@@ -14,6 +14,7 @@ use windows::Win32::Storage::FileSystem::{
     WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
     FOLDERID_Videos, SHGetFileInfoW, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
@@ -246,6 +247,48 @@ pub fn get_drives() -> Vec<DriveInfo> {
     drives
 }
 
+fn read_explorer_dword(value_name: &str) -> Option<u32> {
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+    let name = to_wide_null(value_name);
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    };
+    (status == windows::Win32::Foundation::ERROR_SUCCESS).then_some(val)
+}
+
+pub fn windows_show_hidden() -> bool {
+    read_explorer_dword("Hidden") == Some(1)
+}
+
+fn windows_show_super_hidden() -> bool {
+    read_explorer_dword("ShowSuperHidden") == Some(1)
+}
+
+#[inline]
+fn is_entry_visible(attrs: u32, show_hidden: bool, show_super_hidden: bool) -> bool {
+    let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+    if !is_hidden {
+        // System-only folders (e.g. AppData\Local, Fonts, custom-icon folders) are always visible in Windows Explorer.
+        return true;
+    }
+    let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+    if is_system {
+        show_hidden && show_super_hidden
+    } else {
+        show_hidden
+    }
+}
+
 pub fn list_directory_fast(dir_path: &str, show_hidden: bool) -> Result<Vec<FileEntry>, String> {
     let trimmed = dir_path.trim_end_matches(['\\', '/']);
     let search_pattern = if trimmed.ends_with(':') {
@@ -275,14 +318,14 @@ pub fn list_directory_fast(dir_path: &str, show_hidden: bool) -> Result<Vec<File
         format!("{}\\", trimmed)
     };
 
+    let show_super_hidden = show_hidden && windows_show_super_hidden();
+
     loop {
         let name = wide_buf_to_string(&data.cFileName);
         if name != "." && name != ".." {
             let attrs = data.dwFileAttributes;
-            let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
-            let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
 
-            if show_hidden || (!is_hidden && !is_system) {
+            if is_entry_visible(attrs, show_hidden, show_super_hidden) {
                 let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
                 let is_symlink = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
                 let size = if is_dir {
@@ -352,19 +395,17 @@ pub fn list_subdirectories(dir_path: &str, show_hidden: bool) -> Result<Vec<SubD
     let mut dirs = Vec::with_capacity(32);
     let base_prefix = format!("{}\\", trimmed);
 
+    let show_super_hidden = show_hidden && windows_show_super_hidden();
+
     loop {
         let attrs = data.dwFileAttributes;
-        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-            let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
-            let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
-            if show_hidden || (!is_hidden && !is_system) {
-                let name = wide_buf_to_string(&data.cFileName);
-                if name != "." && name != ".." {
-                    let mut full_path = String::with_capacity(base_prefix.len() + name.len());
-                    full_path.push_str(&base_prefix);
-                    full_path.push_str(&name);
-                    dirs.push(SubDirEntry { name, path: full_path });
-                }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 && is_entry_visible(attrs, show_hidden, show_super_hidden) {
+            let name = wide_buf_to_string(&data.cFileName);
+            if name != "." && name != ".." {
+                let mut full_path = String::with_capacity(base_prefix.len() + name.len());
+                full_path.push_str(&base_prefix);
+                full_path.push_str(&name);
+                dirs.push(SubDirEntry { name, path: full_path });
             }
         }
         if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
