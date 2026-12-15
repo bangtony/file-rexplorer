@@ -25,6 +25,10 @@ pub enum Dialog {
     Options { pending: String, theme: String, anims: bool, fm: bool, dlg: bool, fm0: bool, dlg0: bool },
     /// "Update available" prompt (its state lives in the `update::Updater` global).
     Update,
+    /// Copy / move conflict question (its state lives in `Explorer::transfer`).
+    Transfer,
+    /// Shift+Delete: "Are you sure you want to permanently delete…?"
+    ConfirmDelete { paths: Vec<String> },
 }
 
 const START_PAGES: [&str; 2] = [super::places::HOME, super::places::THIS_PC];
@@ -127,7 +131,7 @@ impl Explorer {
     }
 
     /// Moves the open dialog to `dialog_closing`, where it fades out (like a WinUI ContentDialog).
-    fn begin_dialog_close(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn begin_dialog_close(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.dialog.take() else { return };
         self.dialog_closing = Some(dialog);
         self.dialog_generation += 1;
@@ -226,6 +230,14 @@ impl Explorer {
                 match crate::win32::integration::set_default_manager(*fm) {
                     Ok(()) => *fm0 = *fm,
                     Err(e) => error = Some(e),
+                }
+                // Apps running as administrator only see machine-wide associations: those need
+                // an administrator prompt (on its own thread, the window keeps working).
+                let on = *fm;
+                if crate::win32::machine::enabled() != on {
+                    std::thread::spawn(move || {
+                        let _ = crate::win32::machine::request(on);
+                    });
                 }
             }
             if *dlg != *dlg0 {
@@ -392,6 +404,17 @@ impl Explorer {
     }
 
     pub(super) fn dialog_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(self.dialog, Some(Dialog::Transfer)) {
+            return self.transfer_key(key, cx);
+        }
+        if matches!(self.dialog, Some(Dialog::ConfirmDelete { .. })) {
+            match key {
+                "escape" => self.close_dialog(window, cx),
+                "enter" => self.confirm_delete_yes(window, cx),
+                _ => return false,
+            }
+            return true;
+        }
         if matches!(self.dialog, Some(Dialog::Update)) {
             match key {
                 "escape" => self.update_later(window, cx),
@@ -669,7 +692,7 @@ impl Explorer {
     }
 
     /// WinUI ProgressBar: 1 px track with a 3 px rounded accent fill, `width` px wide.
-    fn progress_bar(&self, pct: u32, width: Option<f32>) -> gpui::Div {
+    pub(super) fn progress_bar(&self, pct: u32, width: Option<f32>) -> gpui::Div {
         let accent = self.accent_light;
         let k = pct.min(100) as f32 / 100.0;
         let bar = div().relative().h(px(3.)).flex().items_center();
@@ -813,6 +836,8 @@ impl Explorer {
                 Dialog::ChooseDetails { .. } => self.render_choose_details(cx),
                 Dialog::Options { .. } => self.render_options(cx),
                 Dialog::Update => self.render_update(cx),
+                Dialog::Transfer => self.render_transfer_dialog(cx),
+                Dialog::ConfirmDelete { .. } => self.render_confirm_delete(cx),
             };
             self.dialog_closing = self.dialog.take();
             return Some(
@@ -839,6 +864,8 @@ impl Explorer {
             Dialog::ChooseDetails { .. } => self.render_choose_details(cx),
             Dialog::Options { .. } => self.render_options(cx),
             Dialog::Update => self.render_update(cx),
+            Dialog::Transfer => self.render_transfer_dialog(cx),
+            Dialog::ConfirmDelete { .. } => self.render_confirm_delete(cx),
         };
         let generation = self.dialog_generation;
         Some(
@@ -865,5 +892,104 @@ impl Explorer {
                 .with_animation(("dialog-anim", generation), Animation::new(Duration::from_millis(200)).with_easing(anim::fluent_decelerate()), |el, t| el.opacity(t))
                 .into_any_element(),
         )
+    }
+}
+
+impl Explorer {
+    pub(super) fn confirm_permanent_delete(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        self.hide_tip(cx);
+        self.dialog_closing = None;
+        self.dialog = Some(Dialog::ConfirmDelete { paths });
+        self.dialog_generation += 1;
+        self.focus_dialog = true;
+        cx.notify();
+    }
+
+    fn confirm_delete_yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::ConfirmDelete { paths }) = self.dialog.as_ref() else { return };
+        let paths = paths.clone();
+        self.close_dialog(window, cx);
+        let task = cx.background_executor().spawn(async move { crate::win32::shell::delete_paths(&paths, true) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(e) = result {
+                    this.show_toast(e, cx);
+                }
+                this.tab_mut().selected.clear();
+                this.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn render_confirm_delete(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(Dialog::ConfirmDelete { paths }) = self.dialog.as_ref() else { return div().into_any_element() };
+        let accent = self.accent_light;
+        let n = paths.len();
+        let first = paths.first().cloned().unwrap_or_default();
+        let is_dir = std::path::Path::new(&first).is_dir();
+        let (title, text) = if n == 1 {
+            (if is_dir { "Delete Folder" } else { "Delete File" }, format!("Are you sure you want to permanently delete this {}?", if is_dir { "folder" } else { "file" }))
+        } else {
+            ("Delete Multiple Items", format!("Are you sure you want to permanently delete these {n} items?"))
+        };
+        let name = std::path::Path::new(&first).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let icon = (n == 1).then(|| super::icons::shell_image(cx, &first, is_dir, super::icons::Kind::Large)).flatten();
+        let panel = div()
+            .id("confirm-delete")
+            .flex()
+            .flex_col()
+            .w(px(460.))
+            .bg(theme::pick(0x2b2b2b, 0xffffff))
+            .border_1()
+            .border_color(theme::c(0x3a3a3a))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .text_size(px(14.))
+            .text_color(theme::c(0xffffff))
+            .font_family(theme::FONT_WINUI)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let body = div()
+            .flex()
+            .flex_col()
+            .px(px(24.))
+            .pt(px(24.))
+            .pb(px(20.))
+            .child(div().text_size(px(20.)).font_weight(gpui::FontWeight::SEMIBOLD).line_height(px(28.)).child(title))
+            .child(div().mt(px(12.)).line_height(px(20.)).child(text))
+            .child(div().mt(px(4.)).line_height(px(20.)).text_color(theme::c(0xcfcfcf)).child("This can't be undone."))
+            .when(n == 1, |el| {
+                el.child(
+                    div()
+                        .mt(px(16.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(theme::c(0x323232))
+                        .border_1()
+                        .border_color(theme::c(0x3a3a3a))
+                        .child(match icon {
+                            Some(image) => gpui::img(image).size(px(32.)).flex_none().into_any_element(),
+                            None => div().flex_none().size(px(32.)).into_any_element(),
+                        })
+                        .child(div().flex_1().min_w_0().font_weight(gpui::FontWeight::SEMIBOLD).overflow_hidden().text_ellipsis().whitespace_nowrap().child(name)),
+                )
+            });
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .p(px(24.))
+            .bg(theme::c(0x202020))
+            .border_t_1()
+            .border_color(theme::c(0x1c1c1c))
+            .child(dialog_button("del-yes", "Yes", Some(accent), true).on_click(cx.listener(|this, _, window, cx| this.confirm_delete_yes(window, cx))))
+            .child(dialog_button("del-no", "No", None, true).on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))));
+        panel.child(body).child(footer).into_any_element()
     }
 }

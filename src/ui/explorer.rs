@@ -165,6 +165,16 @@ pub struct Explorer {
     pub(super) focus: FocusHandle,
     pub(super) address: Entity<TextInput>,
     pub(super) address_editing: bool,
+    /// Address bar suggestions while typing a path (subfolders matching the last part).
+    pub(super) addr_suggest: Vec<String>,
+    pub(super) addr_sel: Option<usize>,
+    pub(super) addr_suggest_gen: usize,
+    pub(super) addr_scroll: gpui::ScrollHandle,
+    /// Suggestion list scrollbar: (content height, visible height, thumb height) from the last
+    /// frame, and a thumb drag (pointer y, scroll offset) in progress.
+    pub(super) addr_scroll_metrics: (f32, f32, f32),
+    pub(super) addr_thumb_drag: Option<(f32, f32)>,
+    pub(super) viewport_h: f32,
     pub(super) search: Entity<TextInput>,
     pub(super) sidebar_w: f32,
     pub(super) expanded: HashSet<String>,
@@ -203,12 +213,22 @@ pub struct Explorer {
     pub(super) dialog_generation: usize,
     /// A closed dialog playing its fade-out (drawn behind an input-blocking cover).
     pub(super) dialog_closing: Option<super::dialog::Dialog>,
+    /// Running copy / move (see `transfer.rs`) and the ones waiting behind it.
+    pub(super) transfer: Option<super::transfer::Transfer>,
+    pub(super) transfer_queue: std::collections::VecDeque<(Vec<String>, String, super::transfer::Mode)>,
+    pub(super) transfer_generation: usize,
+    /// Focus the dialog / the window on the next render (set where no `Window` is at hand).
+    pub(super) focus_dialog: bool,
+    pub(super) focus_main: bool,
     pub(super) pending_rename: Option<String>,
     /// Selected and scrolled into view once the first folder has loaded ("/select,<path>").
     pending_reveal: Option<String>,
+    /// Selected once the active folder has reloaded (items a copy / move just placed there).
+    pub(super) pending_select: Vec<String>,
     pub(super) rename_on_render: Option<String>,
     pub(super) rename: Option<super::interact::Rename>,
-    pub(super) undo_stack: Option<super::interact::Undo>,
+    /// Undo history (newest last), like Explorer's Ctrl+Z.
+    pub(super) undo_stack: Vec<super::interact::Undo>,
     pub(super) redo_stack: Option<super::interact::Redo>,
     pub(super) drag_pending: Option<(gpui::Point<gpui::Pixels>, Vec<String>)>,
     pub(super) marquee: Option<super::interact::Marquee>,
@@ -267,6 +287,21 @@ pub struct Explorer {
     pub(super) drives_collapsed: bool,
     pub(super) qa_collapsed: bool,
     pub(super) fav_collapsed: bool,
+    pub(super) recent_collapsed: bool,
+    /// WSL has a distribution: show Linux in the navigation pane.
+    pub(super) has_linux: bool,
+    /// Dragging a tab: (tab id, press position, moved far enough to count as a drag, outside
+    /// the tab strip = tear off into a new window on release).
+    pub(super) tab_drag: Option<(usize, gpui::Point<gpui::Pixels>, bool, bool)>,
+    /// A tab to move into a new window on the next render (needs the `Window` to close it here).
+    pub(super) tear_off: Option<usize>,
+    /// Home's Recent files (loaded whenever Home loads).
+    pub(super) recent: Vec<crate::win32::recent::RecentItem>,
+    /// The selected Recent row (Home).
+    pub(super) recent_sel: Option<usize>,
+    /// Home / This PC page scrolling and its scrollbar drag (pointer y, offset).
+    pub(super) dash_scroll: gpui::ScrollHandle,
+    pub(super) dash_thumb_drag: Option<(f32, f32)>,
     pub(super) favorites: Vec<super::prefs::Favorite>,
     pub(super) last_qa_sync: Option<std::time::Instant>,
     pub(super) layout_key: Option<(usize, u64, usize, ViewMode, Option<ColId>, usize, usize)>,
@@ -292,15 +327,20 @@ impl Explorer {
             InputEvent::Submit => {
                 let text = this.address.read(cx).text().to_string();
                 this.address_editing = false;
+                this.clear_address_suggestions();
                 window.focus(&this.focus, cx);
                 this.submit_address(text, cx);
             }
             InputEvent::Cancel => {
                 this.address_editing = false;
+                this.clear_address_suggestions();
                 window.focus(&this.focus, cx);
                 cx.notify();
             }
-            InputEvent::Changed => cx.notify(),
+            InputEvent::Changed => {
+                this.update_address_suggestions(cx);
+                cx.notify();
+            }
         })
         .detach();
         cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| {
@@ -326,6 +366,7 @@ impl Explorer {
         cx.on_blur(&address_focus, window, |this, _, cx| {
             if this.address_editing {
                 this.address_editing = false;
+                this.clear_address_suggestions();
                 cx.notify();
             }
         })
@@ -350,6 +391,13 @@ impl Explorer {
             focus,
             address,
             address_editing: false,
+            addr_suggest: Vec::new(),
+            addr_sel: None,
+            addr_suggest_gen: 0,
+            addr_scroll: gpui::ScrollHandle::new(),
+            addr_scroll_metrics: (0., 0., 0.),
+            addr_thumb_drag: None,
+            viewport_h: 760.0,
             search,
             sidebar_w,
             expanded: HashSet::new(),
@@ -387,11 +435,17 @@ impl Explorer {
             dialog_focus: cx.focus_handle(),
             dialog_generation: 0,
             dialog_closing: None,
+            transfer: None,
+            transfer_queue: Default::default(),
+            transfer_generation: 0,
+            focus_dialog: false,
+            focus_main: false,
             pending_rename: None,
             pending_reveal: super::take_next_select(),
+            pending_select: Vec::new(),
             rename_on_render: None,
             rename: None,
-            undo_stack: None,
+            undo_stack: Vec::new(),
             redo_stack: None,
             drag_pending: None,
             marquee: None,
@@ -448,6 +502,14 @@ impl Explorer {
             drives_collapsed: super::prefs::bool("drivesCollapsed", false),
             qa_collapsed: super::prefs::bool("qaCollapsed", false),
             fav_collapsed: super::prefs::bool("favCollapsed", false),
+            recent_collapsed: super::prefs::bool("recentCollapsed", false),
+            has_linux: super::places::has_linux(),
+            tab_drag: None,
+            tear_off: None,
+            recent: Vec::new(),
+            recent_sel: None,
+            dash_scroll: gpui::ScrollHandle::new(),
+            dash_thumb_drag: None,
             favorites: super::prefs::favorites(),
             last_qa_sync: Some(std::time::Instant::now()),
             layout_key: None,
@@ -489,6 +551,26 @@ impl Explorer {
         if this.marquee.is_some() {
             this.marquee_move(e, cx);
         }
+        if this.tab_drag.is_some() {
+            this.tab_drag_move(e, cx);
+        }
+        if let Some((start_y, start_off)) = this.dash_thumb_drag {
+            let view = f32::from(this.dash_scroll.bounds().size.height);
+            let max = f32::from(this.dash_scroll.max_offset().y);
+            let thumb = (view * view / (view + max)).max(28.);
+            let ratio = if view > thumb { max / (view - 4. - thumb) } else { 0. };
+            let off = (start_off + (f32::from(e.position.y) - start_y) * ratio).clamp(0., max);
+            this.dash_scroll.set_offset(gpui::point(px(0.), px(-off)));
+            cx.notify();
+        }
+        if let Some((start_y, start_off)) = this.addr_thumb_drag {
+            let (content, visible, thumb) = this.addr_scroll_metrics;
+            let track = (visible - thumb).max(1.);
+            let max = (content - visible).max(0.);
+            let off = (start_off + (f32::from(e.position.y) - start_y) * max / track).clamp(0., max);
+            this.addr_scroll.set_offset(gpui::point(px(0.), px(-off)));
+            cx.notify();
+        }
         if this.nav_move.is_some() {
             if e.dragging() {
                 this.nav_move_update(f32::from(e.position.y), cx);
@@ -513,6 +595,14 @@ impl Explorer {
         this.arrow_hold = None;
         this.col_drag = None;
         this.drag_pending = None;
+        this.addr_thumb_drag = None;
+        if this.dash_thumb_drag.take().is_some() {
+            cx.notify();
+        }
+        if let Some((id, _, true, true)) = this.tab_drag.take() {
+            this.tear_off = Some(id);
+            cx.notify();
+        }
         if this.col_move_finish(cx) {
             this.suppress_header_click = true;
         }
@@ -575,6 +665,19 @@ impl Explorer {
         }
         let id = tab.id;
         let path = tab.path.clone();
+        if path == HOME {
+            // Files opened here, merged with Windows' own Recent (when it keeps one).
+            let own = super::prefs::recent_files();
+            let task = cx.background_executor().spawn(async move { crate::win32::recent::merged(own, 500) });
+            cx.spawn(async move |this, cx| {
+                let items = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.recent = items;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let show_hidden = self.show_hidden;
         let places = self.places.clone();
         if let Some(q) = self.tabs[index].search.clone() {
@@ -620,9 +723,15 @@ impl Explorer {
             cx.background_executor().spawn(async move { Ok(crate::win32::fs::list_gallery_items().into_iter().map(Entry::from).collect::<Vec<_>>()) })
         } else if path == RECYCLE_BIN {
             cx.background_executor().spawn(async move { Ok(crate::win32::recycle_bin::list_items().into_iter().map(Entry::from).collect::<Vec<_>>()) })
+        } else if path == super::places::NETWORK || path == super::places::LINUX {
+            let shell = if path == super::places::NETWORK { super::places::NETWORK_SHELL } else { super::places::LINUX_SHELL };
+            cx.background_executor().spawn(async move { crate::win32::recycle_bin::list_shell_folder(shell).map(|v| v.into_iter().map(Entry::from).collect::<Vec<_>>()) })
         } else {
             cx.background_executor().spawn(async move {
-                crate::win32::fs::list_directory_fast(&path, show_hidden).map(|v| v.into_iter().map(Entry::from).collect::<Vec<_>>())
+                // A computer on the network (`\\host`) has shares, not files: list it through the shell.
+                crate::win32::fs::list_directory_fast(&path, show_hidden)
+                    .or_else(|e| if path.starts_with("\\\\") { crate::win32::recycle_bin::list_shell_folder(&path) } else { Err(e) })
+                    .map(|v| v.into_iter().map(Entry::from).collect::<Vec<_>>())
             })
         };
         cx.spawn(async move |this, cx| {
@@ -661,6 +770,26 @@ impl Explorer {
         }
         if id == active_id {
             self.relayout();
+            let placed = std::mem::take(&mut self.pending_select);
+            if !placed.is_empty() {
+                let want: HashSet<String> = placed.iter().map(|p| p.to_lowercase()).collect();
+                let hits: Vec<usize> = self.tab().entries.iter().enumerate().filter(|(_, e)| want.contains(&e.path.to_lowercase())).map(|(i, _)| i).collect();
+                let paths: Vec<String> = hits.iter().map(|&i| self.tab().entries[i].path.clone()).collect();
+                let tab = self.tab_mut();
+                tab.selected = paths.into_iter().collect();
+                if let Some(&ix) = hits.first() {
+                    tab.cursor = Some(ix);
+                    tab.anchor = Some(ix);
+                    let pos = tab.layout.iter().position(|v| match v {
+                        VItem::Row(i) => *i == ix,
+                        VItem::Cards(a, b) => (*a..*b).contains(&ix),
+                        VItem::Group(_) => false,
+                    });
+                    if let Some(pos) = pos {
+                        tab.list.scroll_to(gpui::ListOffset { item_ix: pos.saturating_sub(4), offset_in_item: gpui::px(0.) });
+                    }
+                }
+            }
             if let Some(want) = self.pending_reveal.take() {
                 if let Some(ix) = self.tab().entries.iter().position(|e| e.path.eq_ignore_ascii_case(&want)) {
                     let path = self.tab().entries[ix].path.clone();
@@ -755,6 +884,7 @@ impl Explorer {
 
     /// Window focus: what 0.1.0 refreshed on `focus` (bin, clipboard, accent, Quick access + Jump List).
     fn on_activated(&mut self, cx: &mut Context<Self>) {
+        self.check_recycle_bin(cx);
         // "Use system setting": pick up a Windows light/dark switch when the user comes back.
         let light = super::theme::resolve(super::prefs::raw("theme").as_deref());
         if light != super::theme::is_light() {
@@ -924,6 +1054,18 @@ impl Explorer {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         let index = self.active;
         self.load(index, cx);
+        self.check_recycle_bin(cx);
+    }
+
+    /// Re-reads whether the Recycle Bin is empty (its icon shows it), off the UI thread.
+    pub(super) fn check_recycle_bin(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move { crate::win32::recycle_bin::check_empty() });
+        cx.spawn(async move |_, cx| {
+            if task.await {
+                cx.update(|cx| cx.refresh_windows());
+            }
+        })
+        .detach();
     }
 
     /// Refresh button / F5: spin the icon and replay the row entrance like 0.1.0.
@@ -944,7 +1086,7 @@ impl Explorer {
         if Places::is_virtual(&normalized) || std::path::Path::new(&normalized).is_dir() {
             self.navigate(normalized, cx);
         } else {
-            let _ = crate::win32::shell::open_path(&t);
+            let _ = super::prefs::open_and_remember(&t);
             cx.notify();
         }
     }
@@ -963,7 +1105,7 @@ impl Explorer {
         if entry.is_dir {
             self.navigate(entry.path, cx);
         } else if !self.picker_open_file(&entry.path, cx) {
-            let _ = crate::win32::shell::open_path(&entry.path);
+            let _ = super::prefs::open_and_remember(&entry.path);
         }
     }
 
@@ -1168,9 +1310,19 @@ impl Focusable for Explorer {
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::icons::flush_evicted_images(window, cx);
+        if std::mem::take(&mut self.focus_dialog) {
+            window.focus(&self.dialog_focus, cx);
+        }
+        if let Some(id) = self.tear_off.take() {
+            self.move_tab_to_new_window(id, window, cx);
+        }
+        if std::mem::take(&mut self.focus_main) {
+            window.focus(&self.focus, cx);
+        }
         self.sync_window(window);
         self.sync_theme(cx);
         self.viewport_w = f32::from(window.viewport_size().width);
+        self.viewport_h = f32::from(window.viewport_size().height);
         let maximized = if window.is_maximized() { "1" } else { "0" };
         // A picker window keeps the user's window state and settings as they are.
         if super::picker::active() {
@@ -1184,9 +1336,9 @@ impl Render for Explorer {
         }
         self.sync_watch(cx);
         self.sync_columns();
-        if !super::picker::active() {
-            self.persist();
-        }
+        // Pickers too: columns, widths, sort, view and pane settings changed in an Open / Save
+        // dialog stay for the next one (the window state above is left alone).
+        self.persist();
         if let Some(path) = self.rename_on_render.take() {
             if self.tab().selected.len() == 1 && self.tab().selected.contains(&path) {
                 self.start_rename(window, cx);
@@ -1373,6 +1525,7 @@ impl Render for Explorer {
             .when_some(self.render_tip(window), |el, t| el.child(t))
             .when_some(self.render_menus(cx), |el, m| el.child(m))
             .when_some(self.render_toast(), |el, t| el.child(t))
+            .when_some(self.render_transfer_panel(cx), |el, t| el.child(t))
             .when_some(self.render_dialog(cx), |el, d| el.child(d))
     }
 }

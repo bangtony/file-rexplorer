@@ -260,3 +260,53 @@ pub fn empty(raw_hwnd: isize) -> Result<(), String> {
         }
     }
 }
+
+/// Lists a shell namespace folder by parsing name (`shell:::{…}` or a UNC path like `\\host`),
+/// for places plain directory listing can't read: Network, a computer's shares, WSL distros.
+pub fn list_shell_folder(parsing: &str) -> Result<Vec<super::fs::FileEntry>, String> {
+    let _com = ComGuard::new();
+    let mut out = Vec::new();
+    unsafe {
+        let wide = to_wide_null(parsing);
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_err() || pidl.is_null() {
+            return Err(format!("{parsing} is not available"));
+        }
+        let folder = SHBindToObject::<Option<&IShellFolder>, Option<&IBindCtx>, IShellFolder>(None, pidl as *const ITEMIDLIST, None).ok();
+        CoTaskMemFree(Some(pidl as *const _));
+        let Some(folder) = folder else { return Err(format!("{parsing} is not available")) };
+        for_each_child(&folder, |child| {
+            let path = display_name(&folder, child, SHGDN_FORPARSING);
+            let name = display_name(&folder, child, SHGDN_NORMAL);
+            if !path.is_empty() {
+                let rest = path.trim_start_matches('\\');
+                let file_type = if path.starts_with("\\\\") && !rest.contains('\\') {
+                    "Computer"
+                } else if path.starts_with("\\\\") && rest.matches('\\').count() == 1 {
+                    "Network share"
+                } else {
+                    "File folder"
+                };
+                out.push(super::fs::FileEntry { name, path, is_dir: true, is_symlink: false, size: 0, modified: 0, created: 0, extension: String::new(), file_type: file_type.to_string() });
+            }
+            true
+        });
+    }
+    out.sort_by_key(|e| e.name.to_lowercase());
+    Ok(out)
+}
+
+static EMPTY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Whether the Recycle Bin (all drives) is empty, as last checked (assumed empty before the first check).
+pub fn is_empty() -> bool {
+    EMPTY.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Checks again (blocking: call off the UI thread); true when it changed.
+pub fn check_empty() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    let empty = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok_and(|_| info.i64NumItems == 0);
+    EMPTY.swap(empty as u8, std::sync::atomic::Ordering::Relaxed) != empty as u8
+}

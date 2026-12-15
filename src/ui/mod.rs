@@ -22,6 +22,7 @@ mod theme;
 mod titlebar;
 mod update;
 mod toolbar;
+mod transfer;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -267,6 +268,12 @@ fn run_picker(req: picker::PickRequest) {
                     windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(HWND(hwnd as *mut _), windows::Win32::UI::WindowsAndMessaging::GWLP_HWNDPARENT, owner);
                 }
             }
+            // Closed with X / Alt+F4: give the (still disabled) owner back its activation before
+            // this window goes away, or Windows activates some other window and the app falls behind.
+            window.on_window_should_close(cx, move |_, _| {
+                picker::release_owner(owner);
+                true
+            });
             cx.new(|cx| {
                 let mut e = Explorer::new(path, places, hwnd, window, cx);
                 e.init_picker(req, window, cx);
@@ -289,13 +296,28 @@ pub fn run() {
         let ok = crate::win32::integration::set_default_manager(on).is_ok();
         std::process::exit(if ok { 0 } else { 1 });
     }
+    // `--machine-integration on|off` (run elevated): folders opened by apps running as
+    // administrator go to File Rexplorer (see `win32::machine`).
+    if let Some(i) = args.iter().position(|a| a == "--machine-integration") {
+        let on = args.get(i + 1).map(|v| v == "on").unwrap_or(true);
+        let ok = crate::win32::machine::apply(on).is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     // Restarted by an update: let the old process finish exiting first, so this one doesn't
     // forward its path to it.
     crate::win32::update::wait_for_previous();
     let arg = crate::win32::instance::extract_cli_open_path();
+    // The Program Files relay (started by an elevated app): hand the folder to the user's
+    // File Rexplorer, unelevated, and exit.
+    if crate::win32::machine::is_relay() {
+        crate::win32::machine::relay(arg, forward_to_running);
+        return;
+    }
     if forward_to_running(&arg) {
         return;
     }
+    // The Open / Save dialogs DLL travels inside the exe: keep the copy next to it current.
+    crate::win32::integration::sync_dialog_dll();
     crate::win32::instance::trace("forward-checked");
     preload_places();
     gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {

@@ -48,7 +48,7 @@ impl Explorer {
     fn icon_for(&self, path: &str) -> String {
         let normalized = self.places.normalize(path);
         match normalized.as_str() {
-            RECYCLE_BIN => "__recycle".to_string(),
+            RECYCLE_BIN => self.places.icon_key(RECYCLE_BIN),
             THIS_PC | HOME | GALLERY => self.places.icon_key(&normalized),
             _ => self.places.icon_key(&normalized),
         }
@@ -109,7 +109,7 @@ impl Explorer {
                 if self.nav_show_libraries {
                     self.push_libraries(&mut items, 1, &desktop);
                 }
-                items.push(NavItem::Row(NavRow { label: RECYCLE_BIN.into(), path: RECYCLE_BIN.into(), icon: "__recycle".into(), depth: 1, expandable: false, pinned: false, parent: desktop.clone() }));
+                items.push(NavItem::Row(NavRow { label: RECYCLE_BIN.into(), path: RECYCLE_BIN.into(), icon: self.places.icon_key(RECYCLE_BIN), depth: 1, expandable: false, pinned: false, parent: desktop.clone() }));
                 self.push_tree(&mut items, &desktop, 1);
             }
             return items;
@@ -127,6 +127,11 @@ impl Explorer {
         }
         if self.nav_show_libraries {
             self.push_libraries(&mut items, 0, "");
+        }
+        // Like Explorer: Network, and Linux when WSL has a distribution.
+        items.push(NavItem::Row(NavRow { label: super::places::NETWORK.into(), path: super::places::NETWORK.into(), icon: "__network".into(), depth: 0, expandable: false, pinned: false, parent: String::new() }));
+        if self.has_linux {
+            items.push(NavItem::Row(NavRow { label: super::places::LINUX.into(), path: super::places::LINUX.into(), icon: "__linux".into(), depth: 0, expandable: false, pinned: false, parent: String::new() }));
         }
         items
     }

@@ -53,6 +53,7 @@ impl Explorer {
         let body = if home { self.render_home(cx) } else { self.render_this_pc(cx) };
         // The size tracker sits outside the scroll area: inside, it made the content taller than
         // the view, so a page that fits could still be scrolled a few pixels.
+        let scrollbar = self.render_dash_scrollbar(cx);
         div()
             .relative()
             .flex()
@@ -66,12 +67,19 @@ impl Explorer {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.dash_scroll)
                     .pt(px(4.))
                     .pr(px(18.))
                     .pb(px(8.))
                     .pl(px(10.))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        if this.recent_sel.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .child(body),
             )
+            .when_some(scrollbar, |el, sb| el.child(sb))
             .into_any_element()
     }
 
@@ -175,10 +183,10 @@ impl Explorer {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggled_chevron(format!("dash:{id}"));
-                if id == "qa-header" {
-                    this.qa_collapsed = !this.qa_collapsed;
-                } else {
-                    this.fav_collapsed = !this.fav_collapsed;
+                match id {
+                    "qa-header" => this.qa_collapsed = !this.qa_collapsed,
+                    "recent-header" => this.recent_collapsed = !this.recent_collapsed,
+                    _ => this.fav_collapsed = !this.fav_collapsed,
                 }
                 cx.notify();
             }))
@@ -307,14 +315,147 @@ impl Explorer {
                 root = root.child(div().flex().flex_wrap().gap_y(px(4.)).gap_x(px(24.)).pl(px(52.)).mb(px(18.)).children(cards));
             }
         }
+        root = root.child(div().mt(px(10.)).child(self.home_header("recent-header", "Recent", self.recent_collapsed, cx)));
+        if !self.recent_collapsed {
+            root = root.child(self.render_recent(cx));
+        }
         root.into_any_element()
+    }
+
+    /// Home > Recent: the files opened last (Name, Date accessed, Location), like Explorer.
+    fn render_recent(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.recent.is_empty() {
+            return div().pl(px(36.)).text_size(px(12.)).text_color(theme::c(0x9e9e9e)).child("After you've opened some files, we'll show the most recent ones here.").into_any_element();
+        }
+        let head = |label: &'static str, w: Option<f32>| {
+            let d = div().text_size(px(12.)).text_color(theme::c(0xcfcfcf)).whitespace_nowrap().overflow_hidden();
+            match w {
+                Some(w) => d.w(px(w)).flex_none(),
+                None => d.flex_1().min_w_0(),
+            }
+            .child(label)
+        };
+        let mut rows = vec![div().flex().items_center().h(px(28.)).px(px(10.)).gap(px(12.)).border_b_1().border_color(theme::c(0x2b2b2b)).child(head("Name", None)).child(head("Date accessed", Some(150.))).child(head("Location", Some(260.))).into_any_element()];
+        for (i, item) in self.recent.clone().into_iter().enumerate() {
+            let icon = small_icon(cx, &item.path, false);
+            let folder = std::path::Path::new(&item.path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let location = self.places.title(&folder);
+            let open = item.path.clone();
+            let menu_path = item.path.clone();
+            rows.push(
+                div()
+                    .id(("recent", i))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(12.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(3.))
+                    .border_1()
+                    .when(self.recent_sel == Some(i), |el| el.bg(theme::c(0x444444)).border_color(theme::c(0x5c5c5c)))
+                    .when(self.recent_sel != Some(i), |el| el.border_color(theme::ca(0x00000000)).hover(|s| s.bg(theme::pick(0x2a2a2a, 0xe5f3ff))))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.recent_sel = Some(i);
+                        this.tab_mut().selected.clear();
+                        cx.notify();
+                        if e.click_count >= 2 {
+                            if let Err(err) = super::prefs::open_and_remember(&open) {
+                                this.show_toast(err, cx);
+                            }
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.recent_sel = Some(i);
+                        this.tab_mut().selected.clear();
+                        let (p1, p2, p3) = (menu_path.clone(), menu_path.clone(), menu_path.clone());
+                        let entries = vec![
+                            menu::item("Open", move |this, _, cx| {
+                                if let Err(err) = super::prefs::open_and_remember(&p1) {
+                                    this.show_toast(err, cx);
+                                }
+                            })
+                            .entry(),
+                            menu::item("Open file location", move |this, _, cx| {
+                                let dir = std::path::Path::new(&p2).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                                this.pending_select = vec![p2.clone()];
+                                this.navigate(dir, cx);
+                            })
+                            .entry(),
+                            menu::Entry::Sep,
+                            menu::item("Remove from Recent", move |this, _, cx| {
+                                super::prefs::remove_recent(&p3);
+                                this.recent.retain(|r| !r.path.eq_ignore_ascii_case(&p3));
+                                this.recent_sel = None;
+                                cx.notify();
+                            })
+                            .entry(),
+                        ];
+                        this.open_menu(MenuStyle::Classic, entries, e.position, None, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(match icon {
+                                Some(image) => img(image).size(px(16.)).flex_none().into_any_element(),
+                                None => div().size(px(16.)).flex_none().into_any_element(),
+                            })
+                            .child(div().text_size(px(12.)).text_color(theme::c(0xffffff)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(item.name.clone())),
+                    )
+                    .child(div().w(px(150.)).flex_none().text_size(px(12.)).text_color(theme::c(0xb4b4b4)).whitespace_nowrap().child(super::model::format_date(item.opened)))
+                    .child(div().w(px(260.)).flex_none().text_size(px(12.)).text_color(theme::c(0xb4b4b4)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(location))
+                    .into_any_element(),
+            );
+        }
+        // Like a Details list: rows (and their selection) only as wide as the columns.
+        div().flex().flex_col().ml(px(36.)).mr(px(16.)).mb(px(18.)).max_w(px(820.)).children(rows).into_any_element()
     }
 
     fn open_favorite(&mut self, fav: &super::prefs::Favorite, cx: &mut Context<Self>) {
         if fav.is_dir {
             self.navigate(fav.path.clone(), cx);
-        } else if let Err(e) = crate::win32::shell::open_path(&fav.path) {
+        } else if let Err(e) = super::prefs::open_and_remember(&fav.path) {
             self.show_toast(e, cx);
         }
+    }
+}
+
+impl Explorer {
+    /// Home / This PC: a WinUI-style scrollbar (thin thumb, wider on hover, draggable).
+    fn render_dash_scrollbar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = f32::from(self.dash_scroll.bounds().size.height);
+        let max = f32::from(self.dash_scroll.max_offset().y);
+        if max <= 0.5 || view <= 0. {
+            return None;
+        }
+        let thumb = (view * view / (view + max)).max(28.);
+        let off = (-f32::from(self.dash_scroll.offset().y)).clamp(0., max);
+        let top = 2. + (view - 4. - thumb) * (off / max);
+        let dragging = self.dash_thumb_drag.is_some();
+        Some(
+            div()
+                .id("dash-thumb")
+                .absolute()
+                .top(px(top))
+                .right(px(3.))
+                .w(px(if dragging { 6. } else { 3. }))
+                .h(px(thumb))
+                .rounded(px(3.))
+                .bg(theme::c(if dragging { 0xb5b5b5 } else { 0x8e8e8e }))
+                .hover(|s| s.w(px(6.)).bg(theme::c(0xa8a8a8)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let off = -f32::from(this.dash_scroll.offset().y);
+                    this.dash_thumb_drag = Some((f32::from(e.position.y), off));
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
     }
 }

@@ -96,7 +96,7 @@ thread_local! {
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// This process is a picker (no Jump List, window state or other settings of its own).
+/// This process is a picker (no Jump List or window state writes; view settings are saved).
 pub fn active() -> bool {
     ACTIVE.with(|a| a.get())
 }
@@ -456,15 +456,23 @@ impl Explorer {
 /// Like a real modal dialog: give the owner back its input and activation *before* our window
 /// goes away. Otherwise Windows activates some other app while the owner is still disabled and
 /// the owner (a browser, say) drops behind it as if minimized.
-fn release_owner(owner: isize) {
+/// Re-enables the asking app's window and makes it the active one again, before the picker
+/// window closes (every way of closing it: Open / Save, Cancel, Esc, X, Alt+F4).
+pub(super) fn release_owner(owner: isize) {
     if owner == 0 {
         return;
     }
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
     let owner = HWND(owner as *mut _);
     unsafe {
+        // The asking app may bring itself forward too (its DLL side does after we exit).
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(owner, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
         let _ = EnableWindow(owner, true);
         if IsIconic(owner).as_bool() {
             let _ = ShowWindow(owner, SW_RESTORE);

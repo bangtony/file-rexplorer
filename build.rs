@@ -109,4 +109,31 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("resources.res");
     std::fs::write(&out, res).expect("write resources.res");
     println!("cargo:rustc-link-arg-bins={}", out.display());
+    embed_dialogs_dll();
+}
+
+/// Builds the `dialogs` crate (rexplorer_dialogs.dll) in a target directory of its own and puts
+/// it in OUT_DIR, where `win32::integration` embeds it: File Rexplorer ships as one exe and
+/// writes the DLL next to itself when it starts.
+fn embed_dialogs_dll() {
+    for p in ["dialogs/src", "dialogs/Cargo.toml"] {
+        println!("cargo:rerun-if-changed={p}");
+    }
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let target = root.join("target").join("embed-dialogs");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let status = std::process::Command::new(cargo)
+        .current_dir(&root)
+        .args(["build", "--release", "-p", "rexplorer_dialogs", "--target-dir"])
+        .arg(&target)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .status()
+        .expect("run cargo for the dialogs DLL");
+    assert!(status.success(), "building rexplorer_dialogs.dll failed");
+    let dll = target.join("release").join("rexplorer_dialogs.dll");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("rexplorer_dialogs.dll");
+    std::fs::copy(&dll, &out).expect("copy rexplorer_dialogs.dll");
 }

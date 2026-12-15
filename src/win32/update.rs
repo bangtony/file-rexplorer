@@ -257,7 +257,7 @@ pub fn cleanup_old() {
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let ours = name.starts_with(&stem) || name.starts_with("rexplorer_dialogs.dll");
-        if ours && (name.ends_with(".old") || name.ends_with(".new")) {
+        if ours && (name.ends_with(".old") || name.contains(".old") || name.ends_with(".new")) {
             let _ = std::fs::remove_file(entry.path());
         }
     }

@@ -226,6 +226,7 @@ impl Explorer {
         v.insert("drivesCollapsed", self.drives_collapsed.to_string());
         v.insert("qaCollapsed", self.qa_collapsed.to_string());
         v.insert("favCollapsed", self.fav_collapsed.to_string());
+        v.insert("recentCollapsed", self.recent_collapsed.to_string());
         v.insert("navShowLibraries", self.nav_show_libraries.to_string());
         v.insert("navShowAllFolders", self.nav_show_all.to_string());
         v.insert("navExpandToCurrentFolder", self.nav_expand_current.to_string());
@@ -275,4 +276,42 @@ impl Explorer {
             tab.group_by = None;
         }
     }
+}
+
+/// Files opened through File Rexplorer, newest first: (path, ms since the Unix epoch). Home's
+/// Recent shows these too, so it works even when Windows keeps no recent-files history.
+pub fn recent_files() -> Vec<(String, i64)> {
+    match json("recentFiles") {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| Some((v.get(0)?.as_str()?.to_string(), v.get(1)?.as_i64()?))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn add_recent(path: &str) {
+    if super::picker::active() || !std::path::Path::new(path).is_file() {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let mut list = recent_files();
+    list.retain(|(p, _)| !p.eq_ignore_ascii_case(path));
+    list.insert(0, (path.to_string(), now));
+    list.truncate(500);
+    let v = Value::Array(list.into_iter().map(|(p, t)| Value::Array(vec![Value::String(p), Value::from(t)])).collect());
+    set_json("recentFiles", &v);
+}
+
+/// Opens a file / folder with its default program and remembers files for Home > Recent.
+pub fn open_and_remember(path: &str) -> Result<(), String> {
+    let r = crate::win32::shell::open_path(path);
+    if r.is_ok() {
+        add_recent(path);
+    }
+    r
+}
+
+pub fn remove_recent(path: &str) {
+    let mut list = recent_files();
+    list.retain(|(p, _)| !p.eq_ignore_ascii_case(path));
+    let v = Value::Array(list.into_iter().map(|(p, t)| Value::Array(vec![Value::String(p), Value::from(t)])).collect());
+    set_json("recentFiles", &v);
 }

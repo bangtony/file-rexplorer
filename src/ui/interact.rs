@@ -18,12 +18,59 @@ pub struct Rename {
     pub width: f32,
 }
 
+/// What Ctrl+Z reverses (like Explorer: renames, copies, moves, deletes and new items).
 pub enum Undo {
     Rename { old_path: String, new_path: String, old_name: String },
+    /// Files / folders a copy created: moved to the Recycle Bin on undo.
+    Copy { files: Vec<String>, dirs: Vec<String> },
+    /// (from, to) of moved items, and the folders the move created.
+    Move { moves: Vec<(String, String)>, dirs: Vec<String> },
+    /// Items moved to the Recycle Bin: restored on undo.
+    Delete { paths: Vec<String> },
+    /// A new folder / file: moved to the Recycle Bin on undo.
+    New { path: String },
 }
 
 pub enum Redo {
     Rename { old_path: String, new_path: String, new_name: String },
+    Move { moves: Vec<(String, String)>, dirs: Vec<String> },
+    Delete { paths: Vec<String> },
+}
+
+/// Moves `from` -> `to` (any volume), creating the destination folder.
+fn move_path(from: &str, to: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVE_FILE_FLAGS};
+    if let Some(parent) = std::path::Path::new(to).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let f = crate::win32::fs::to_wide_null(from);
+    let t = crate::win32::fs::to_wide_null(to);
+    unsafe { MoveFileExW(PCWSTR(f.as_ptr()), PCWSTR(t.as_ptr()), MOVE_FILE_FLAGS(MOVEFILE_COPY_ALLOWED.0)) }.map_err(|e| format!("{}: {}", file_name(from), e.message()))
+}
+
+/// The outermost of `paths` (an item inside another listed folder is dropped).
+fn outermost(paths: Vec<String>) -> Vec<String> {
+    let lower: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+    paths.iter().enumerate().filter(|(i, _)| !lower.iter().enumerate().any(|(j, q)| j != *i && lower[*i].starts_with(&format!("{q}\\")))).map(|(_, p)| p.clone()).collect()
+}
+
+/// Restores items deleted from `paths` (their newest copies in the Recycle Bin).
+fn restore_deleted(hwnd: isize, paths: &[String]) -> Result<usize, String> {
+    let want: std::collections::HashSet<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+    let mut best: std::collections::HashMap<String, (i64, String)> = Default::default();
+    for e in crate::win32::recycle_bin::list_items() {
+        let original = std::path::Path::new(&e.original_location).join(&e.name).to_string_lossy().to_lowercase();
+        if want.contains(&original) && best.get(&original).is_none_or(|b| e.deleted > b.0) {
+            best.insert(original, (e.deleted, e.path.clone()));
+        }
+    }
+    let items: Vec<String> = best.into_values().map(|(_, p)| p).collect();
+    if items.is_empty() {
+        return Err("The deleted items are no longer in the Recycle Bin".into());
+    }
+    crate::win32::recycle_bin::invoke_verb(hwnd, &items, "undelete")?;
+    Ok(items.len())
 }
 
 pub struct Marquee {
@@ -131,8 +178,7 @@ impl Explorer {
         }
         match crate::win32::shell::rename_path(&rename.path, &next) {
             Ok(new_path) => {
-                self.undo_stack = Some(Undo::Rename { old_path: rename.path.clone(), new_path: new_path.clone(), old_name });
-                self.redo_stack = None;
+                self.push_undo(Undo::Rename { old_path: rename.path.clone(), new_path: new_path.clone(), old_name });
                 let tab = self.tab_mut();
                 let clicked_other = !from_enter && !tab.selected.is_empty() && !tab.selected.contains(&rename.path);
                 let clicked_bg = !from_enter && tab.selected.is_empty();
@@ -147,30 +193,126 @@ impl Explorer {
     }
 
     pub(super) fn can_undo(&self) -> bool {
-        self.undo_stack.is_some()
+        !self.undo_stack.is_empty()
+    }
+
+    /// A new undoable action (clears Redo, like Explorer). Keeps the last 50.
+    pub(super) fn push_undo(&mut self, undo: Undo) {
+        self.undo_stack.push(undo);
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack = None;
+    }
+
+    /// "Undo Rename", "Undo Copy"… for menus.
+    pub(super) fn undo_label(&self) -> &'static str {
+        match self.undo_stack.last() {
+            Some(Undo::Rename { .. }) => "Undo Rename",
+            Some(Undo::Copy { .. }) => "Undo Copy",
+            Some(Undo::Move { .. }) => "Undo Move",
+            Some(Undo::Delete { .. }) => "Undo Delete",
+            Some(Undo::New { .. }) => "Undo New",
+            None => "Undo",
+        }
+    }
+
+    /// Runs `f` off the UI thread, then shows its message (or error) and refreshes.
+    fn run_undo(&mut self, redo: Option<Redo>, f: impl FnOnce() -> Result<String, String> + Send + 'static, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move { f() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(msg) => {
+                        this.redo_stack = redo;
+                        this.show_toast(msg, cx);
+                    }
+                    Err(e) => this.show_toast(e, cx),
+                }
+                this.tab_mut().selected.clear();
+                this.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
-        let Some(Undo::Rename { old_path, new_path, old_name }) = self.undo_stack.take() else { return };
-        match crate::win32::shell::rename_path(&new_path, &old_name) {
-            Ok(_) => {
-                self.redo_stack = Some(Redo::Rename { old_path, new_path: new_path.clone(), new_name: file_name(&new_path) });
-                self.refresh(cx);
-                self.show_toast("Undid rename", cx);
+        let Some(undo) = self.undo_stack.pop() else { return };
+        let hwnd = self.hwnd;
+        match undo {
+            Undo::Rename { old_path, new_path, old_name } => match crate::win32::shell::rename_path(&new_path, &old_name) {
+                Ok(_) => {
+                    self.redo_stack = Some(Redo::Rename { old_path, new_path: new_path.clone(), new_name: file_name(&new_path) });
+                    self.refresh(cx);
+                    self.show_toast("Undid rename", cx);
+                }
+                Err(e) => self.show_toast(e, cx),
+            },
+            Undo::Copy { files, dirs } => {
+                let mut all = dirs;
+                all.extend(files);
+                let items: Vec<String> = outermost(all).into_iter().filter(|p| std::path::Path::new(p).exists()).collect();
+                self.run_undo(None, move || {
+                    crate::win32::shell::delete_paths(&items, false)?;
+                    Ok(format!("Undid copy ({} {} moved to Recycle Bin)", items.len(), if items.len() == 1 { "item" } else { "items" }))
+                }, cx);
             }
-            Err(e) => self.show_toast(e, cx),
+            Undo::Move { moves, dirs } => {
+                let redo = Redo::Move { moves: moves.clone(), dirs: dirs.clone() };
+                self.run_undo(Some(redo), move || {
+                    let mut failed = None;
+                    for (from, to) in moves.iter().rev() {
+                        if let Err(e) = move_path(to, from) {
+                            failed.get_or_insert(e);
+                        }
+                    }
+                    for d in dirs.iter().rev() {
+                        let _ = std::fs::remove_dir(d);
+                    }
+                    match failed {
+                        Some(e) => Err(format!("Couldn't undo the whole move. {e}")),
+                        None => Ok("Undid move".to_string()),
+                    }
+                }, cx);
+            }
+            Undo::Delete { paths } => {
+                let redo = Redo::Delete { paths: paths.clone() };
+                self.run_undo(Some(redo), move || {
+                    let n = restore_deleted(hwnd, &paths)?;
+                    Ok(format!("Restored {n} {}", if n == 1 { "item" } else { "items" }))
+                }, cx);
+            }
+            Undo::New { path } => {
+                self.run_undo(None, move || {
+                    crate::win32::shell::delete_paths(&[path], false)?;
+                    Ok("Undid new item".to_string())
+                }, cx);
+            }
         }
     }
 
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
-        let Some(Redo::Rename { old_path, new_path, new_name }) = self.redo_stack.take() else { return };
-        match crate::win32::shell::rename_path(&old_path, &new_name) {
-            Ok(_) => {
-                self.undo_stack = Some(Undo::Rename { old_name: file_name(&old_path), old_path, new_path });
-                self.refresh(cx);
-                self.show_toast("Redid rename", cx);
+        let Some(redo) = self.redo_stack.take() else { return };
+        match redo {
+            Redo::Rename { old_path, new_path, new_name } => match crate::win32::shell::rename_path(&old_path, &new_name) {
+                Ok(_) => {
+                    self.undo_stack.push(Undo::Rename { old_name: file_name(&old_path), old_path, new_path });
+                    self.refresh(cx);
+                    self.show_toast("Redid rename", cx);
+                }
+                Err(e) => self.show_toast(e, cx),
+            },
+            Redo::Move { moves, dirs } => {
+                self.undo_stack.push(Undo::Move { moves: moves.clone(), dirs: dirs.clone() });
+                self.run_undo(None, move || {
+                    for (from, to) in &moves {
+                        move_path(from, to)?;
+                    }
+                    Ok("Redid move".to_string())
+                }, cx);
             }
-            Err(e) => self.show_toast(e, cx),
+            Redo::Delete { paths } => self.start_delete(paths, cx),
         }
     }
 
@@ -270,34 +412,16 @@ impl Explorer {
         if paths.is_empty() || !Self::can_drop_into(&paths, &dest) {
             return;
         }
-        let count = paths.len();
-        let noun = if count == 1 { "item" } else { "items" };
-        let to_bin = dest == RECYCLE_BIN;
-        let is_move = same_drive(&paths[0], &dest);
-        let title = self.places.title(&dest);
-        let task = cx.background_executor().spawn({
-            let dest = dest.clone();
-            async move {
-                if to_bin {
-                    crate::win32::shell::delete_paths(&paths, false)
-                } else {
-                    crate::win32::shell::transfer_paths(&paths, &dest, is_move)
-                }
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) if to_bin => this.show_toast(format!("Moved {count} {noun} to Recycle Bin"), cx),
-                    Ok(()) => this.show_toast(format!("{} {count} {noun} to {title}", if is_move { "Moved" } else { "Copied" }), cx),
-                    Err(e) => this.show_toast(e, cx),
-                }
-                this.tab_mut().selected.clear();
-                this.refresh(cx);
-            });
-        })
-        .detach();
+        if dest != RECYCLE_BIN {
+            // Like Explorer: same drive = move, other drive = copy. Files an archiver (WinRAR,
+            // 7-Zip…) extracted to its temp folder for the drag are copied.
+            let temp = std::env::temp_dir().to_string_lossy().trim_end_matches('\\').to_lowercase();
+            let from_temp = paths[0].to_lowercase().starts_with(&format!("{temp}\\"));
+            let is_move = same_drive(&paths[0], &dest) && !from_temp;
+            self.start_transfer(paths, dest, is_move, cx);
+            return;
+        }
+        self.start_delete(paths, cx);
     }
 
     pub(super) fn drop_target_style(&self) -> (Hsla, Hsla) {
@@ -601,6 +725,10 @@ impl Explorer {
     }
 
     pub(super) fn handle_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.address_editing && self.address_suggest_key(e.keystroke.key.as_str(), cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.input_focused(window, cx) || self.dialog.is_some() || self.rename.is_some() {
             return;
         }

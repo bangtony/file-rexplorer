@@ -4,6 +4,28 @@ pub const THIS_PC: &str = "This PC";
 pub const HOME: &str = "Home";
 pub const GALLERY: &str = "Gallery";
 pub const RECYCLE_BIN: &str = "Recycle Bin";
+pub const NETWORK: &str = "Network";
+pub const LINUX: &str = "Linux";
+/// The shell folders behind the two places above.
+pub const NETWORK_SHELL: &str = "shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+pub const LINUX_SHELL: &str = r"\\wsl.localhost";
+
+/// Whether WSL has a Linux distribution installed (per-user Lxss registrations).
+pub fn has_linux() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+    let key = crate::win32::fs::to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Lxss");
+    unsafe {
+        let mut h = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), 0, KEY_READ, &mut h).is_err() {
+            return false;
+        }
+        let mut subkeys = 0u32;
+        let ok = RegQueryInfoKeyW(h, windows::core::PWSTR::null(), None, None, Some(&mut subkeys), None, None, None, None, None, None, None).is_ok();
+        let _ = RegCloseKey(h);
+        ok && subkeys > 0
+    }
+}
 
 pub struct Places {
     pub known: KnownFolders,
@@ -92,7 +114,7 @@ impl Places {
     }
 
     pub fn is_virtual(path: &str) -> bool {
-        matches!(path, THIS_PC | HOME | GALLERY | RECYCLE_BIN)
+        matches!(path, THIS_PC | HOME | GALLERY | RECYCLE_BIN | NETWORK | LINUX)
     }
 
     pub fn title(&self, path: &str) -> String {
@@ -122,7 +144,9 @@ impl Places {
             THIS_PC => "__thispc".to_string(),
             HOME => "__home".to_string(),
             GALLERY => "__gallery".to_string(),
-            RECYCLE_BIN => "__recycle".to_string(),
+            RECYCLE_BIN => if crate::win32::recycle_bin::is_empty() { "__recycle_empty" } else { "__recycle_full" }.to_string(),
+            NETWORK => "__network".to_string(),
+            LINUX => "__linux".to_string(),
             _ => match self.known_folder(path) {
                 Some(key) => format!("__{key}"),
                 None => path.to_string(),

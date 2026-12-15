@@ -1,4 +1,4 @@
-use gpui::{AnimationExt, div, prelude::*, px, svg, AnyElement, Context, Focusable, MouseButton, MouseDownEvent, SharedString, Window};
+use gpui::{deferred, img, AnimationExt, div, prelude::*, px, svg, AnyElement, Context, Focusable, MouseButton, MouseDownEvent, SharedString, Window};
 
 use super::assets;
 use super::explorer::Explorer;
@@ -171,6 +171,7 @@ impl Explorer {
                     )
                 })
                 .child(self.focus_underline_anim("address", true))
+                .when_some(self.render_address_suggestions(cx), |el, list| el.child(list))
                 .into_any_element();
         }
         let path = self.tab().path.clone();
@@ -332,5 +333,190 @@ impl Explorer {
             )
             .child(self.render_address(cx))
             .child(self.render_search(window, cx))
+    }
+}
+
+impl Explorer {
+    pub(super) fn clear_address_suggestions(&mut self) {
+        self.addr_suggest.clear();
+        self.addr_sel = None;
+        self.addr_suggest_gen += 1;
+    }
+
+    /// Like Explorer's address bar: typing "C:\Us" suggests the folders in C:\ that start with "Us".
+    pub(super) fn update_address_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.addr_suggest_gen += 1;
+        let generation = self.addr_suggest_gen;
+        let text = self.address.read(cx).text().to_string();
+        let text = text.trim_start_matches('"').to_string();
+        let show_hidden = self.show_hidden;
+        let Some(cut) = text.rfind('\\') else {
+            self.addr_suggest.clear();
+            self.addr_sel = None;
+            return;
+        };
+        let (dir, prefix) = (text[..=cut].to_string(), text[cut + 1..].to_lowercase());
+        let task = cx.background_executor().spawn(async move {
+            let mut out: Vec<String> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let Ok(meta) = e.metadata() else { continue };
+                    if !meta.is_dir() {
+                        continue;
+                    }
+                    use std::os::windows::fs::MetadataExt;
+                    if !show_hidden && meta.file_attributes() & 0x2 != 0 {
+                        continue;
+                    }
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.to_lowercase().starts_with(&prefix) {
+                        out.push(format!("{dir}{name}"));
+                    }
+                    if out.len() >= 400 {
+                        break;
+                    }
+                }
+            }
+            out.sort_by_key(|a| a.to_lowercase());
+            out
+        });
+        cx.spawn(async move |this, cx| {
+            let list = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.addr_suggest_gen == generation && this.address_editing {
+                    // Nothing to suggest when the only match is what is typed already.
+                    let typed = this.address.read(cx).text().to_lowercase();
+                    this.addr_suggest = if list.len() == 1 && list[0].to_lowercase() == typed { Vec::new() } else { list };
+                    this.addr_sel = None;
+                    this.addr_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Up / Down pick a suggestion (shown in the box), Tab completes it.
+    pub(super) fn address_suggest_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let n = self.addr_suggest.len();
+        if n == 0 {
+            return false;
+        }
+        let sel = match (key, self.addr_sel) {
+            ("down", None) => 0,
+            ("down", Some(i)) => (i + 1) % n,
+            ("up", None) => n - 1,
+            ("up", Some(i)) => (i + n - 1) % n,
+            // Tab: the first press highlights the first suggestion, the next opens the highlighted one.
+            ("tab", None) => 0,
+            ("tab", Some(i)) => {
+                let path = self.addr_suggest[i].clone();
+                self.address_editing = false;
+                self.clear_address_suggestions();
+                self.focus_main = true;
+                self.navigate(path, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        self.addr_sel = Some(sel);
+        self.addr_scroll.scroll_to_item(sel);
+        let path = self.addr_suggest[sel].clone();
+        self.address.update(cx, |a, cx| a.set_text(path, false, cx));
+        cx.notify();
+        true
+    }
+
+    fn render_address_suggestions(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.addr_suggest.is_empty() {
+            return None;
+        }
+        let accent = self.accent_light;
+        let rows: Vec<AnyElement> = self
+            .addr_suggest
+            .clone()
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let selected = self.addr_sel == Some(i);
+                let icon = super::icons::small_icon(cx, &path, true);
+                let p = path.clone();
+                div()
+                    .id(("addr-sug", i))
+                    .relative()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(32.))
+                    .mx(px(4.))
+                    .px(px(10.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(theme::ca(0xffffff0f)))
+                    .hover(|s| s.bg(theme::ca(0xffffff0f)))
+                    .when(selected, |el| el.child(div().absolute().left(px(0.)).top(px(9.)).w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(accent)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.address_editing = false;
+                        this.clear_address_suggestions();
+                        window.focus(&this.focus, cx);
+                        this.navigate(p.clone(), cx);
+                    }))
+                    .child(match icon {
+                        Some(i) => img(i).size(px(16.)).flex_none().into_any_element(),
+                        None => div().size(px(16.)).flex_none().into_any_element(),
+                    })
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(14.)).child(path))
+                    .into_any_element()
+            })
+            .collect();
+        // At most 12 rows, and never past the bottom of the window; more scroll (WinUI scrollbar).
+        let content = rows.len() as f32 * 32. + 8.;
+        let visible = content.min(12. * 32. + 8.).min((self.viewport_h - 84. - 12.).max(32. * 3. + 8.));
+        let scrollable = content > visible + 0.5;
+        let thumb = if scrollable { (visible * visible / content).max(24.) } else { 0. };
+        self.addr_scroll_metrics = (content, visible, thumb);
+        let off = (-f32::from(self.addr_scroll.offset().y)).clamp(0., (content - visible).max(0.));
+        let thumb_y = if scrollable { off / (content - visible) * (visible - thumb) } else { 0. };
+        let dragging = self.addr_thumb_drag.is_some();
+        let list = div()
+            .id("addr-suggestions")
+            .relative()
+            .w(px(520.))
+            .h(px(visible))
+            .rounded(px(8.))
+            .bg(theme::pick(0x2c2c2c, 0xf9f9f9))
+            .border_1()
+            .border_color(theme::c(0x454545))
+            .shadow_lg()
+            .text_color(theme::c(0xffffff))
+            .overflow_hidden()
+            .occlude()
+            .child(div().id("addr-sug-list").size_full().py(px(4.)).flex().flex_col().overflow_y_scroll().track_scroll(&self.addr_scroll).children(rows))
+            .when(scrollable, |el| {
+                el.child(
+                    div()
+                        .id("addr-sug-thumb")
+                        .absolute()
+                        .top(px(thumb_y + 2.))
+                        .right(px(2.))
+                        .w(px(if dragging { 6. } else { 4. }))
+                        .h(px(thumb - 4.))
+                        .rounded(px(3.))
+                        .bg(theme::c(0x9a9a9a))
+                        .hover(|s| s.w(px(6.)).bg(theme::c(0xb0b0b0)))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            let off = -f32::from(this.addr_scroll.offset().y);
+                            this.addr_thumb_drag = Some((f32::from(e.position.y), off));
+                            cx.notify();
+                        })),
+                )
+            });
+        // Always right under the box (its height already fits the window), drawn above everything.
+        Some(deferred(div().absolute().top(px(34.)).left(px(-1.)).child(list)).with_priority(1).into_any_element())
     }
 }

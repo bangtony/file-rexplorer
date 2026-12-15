@@ -16,8 +16,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
     DragQueryFileW, IQueryInfo, IShellFolder, IShellItem2, SHBindToParent,
     SHCreateItemFromParsingName, SHFileOperationW, SHObjectProperties,
-    SHParseDisplayName, ShellExecuteExW, ShellExecuteW, DROPFILES, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FOF_SILENT, FO_COPY, FO_DELETE, FO_MOVE, HDROP,
+    SHParseDisplayName, ShellExecuteExW, DROPFILES, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, HDROP,
     QITIPF_DEFAULT, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
     SHFILEOPSTRUCTW, SHOP_FILEPATH,
 };
@@ -222,24 +222,46 @@ pub fn get_file_shell_details(path: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Opens a file / folder with its default program, on a thread of its own.
+///
+/// Never on the UI thread: handlers such as Store apps (Photos for .webp, …) are activated
+/// through COM and pump window messages while `ShellExecute` runs, which re-enters GPUI in the
+/// middle of the click that started it and ends the process. The thread has its own STA and
+/// waits for the launch to finish (`SEE_MASK_NOASYNC`); failures show Windows' own UI (e.g.
+/// "How do you want to open this file?").
 pub fn open_path(path: &str) -> Result<(), String> {
-    let verb = to_wide_null("open");
-    let target = to_wide_null(path);
-    let res = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(target.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (res.0 as isize) <= 32 {
-        Err(format!("Failed to open '{}'", path))
-    } else {
-        Ok(())
+    if !path.starts_with("shell:") && !path.starts_with("::") && !Path::new(path).exists() {
+        return Err(format!("'{path}' was not found"));
     }
+    let name = file_name_of(path);
+    let path = path.to_string();
+    std::thread::Builder::new()
+        .name("shell-open".into())
+        .spawn(move || unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let verb = to_wide_null("open");
+            let target = to_wide_null(&path);
+            let dir = Path::new(&path).parent().map(|d| to_wide_null(&d.to_string_lossy()));
+            let mut sei = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: windows::Win32::UI::Shell::SEE_MASK_NOASYNC,
+                lpVerb: PCWSTR(verb.as_ptr()),
+                lpFile: PCWSTR(target.as_ptr()),
+                lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let _ = ShellExecuteExW(&mut sei);
+            if com {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open '{name}': {e}"))
+}
+
+fn file_name_of(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
 }
 
 pub fn open_properties(raw_hwnd: isize, path: &str) -> Result<(), String> {
@@ -292,7 +314,9 @@ pub fn delete_paths(paths: &[String], permanent: bool) -> Result<(), String> {
     let from_buf = build_double_null_wide(paths);
     let mut flags = (FOF_NOCONFIRMATION | FOF_SILENT).0 as u16;
     if !permanent {
-        flags |= FOF_ALLOWUNDO.0 as u16;
+        // Items too big for the Recycle Bin (or on drives without one): ask before deleting
+        // them for good, like Explorer, instead of doing it silently.
+        flags |= (FOF_ALLOWUNDO.0 | FOF_WANTNUKEWARNING.0) as u16;
     }
 
     let mut op = SHFILEOPSTRUCTW {
@@ -305,30 +329,6 @@ pub fn delete_paths(paths: &[String], permanent: bool) -> Result<(), String> {
     let code = unsafe { SHFileOperationW(&mut op) };
     if code != 0 {
         Err(format!("Delete failed with Win32 code {}", code))
-    } else {
-        Ok(())
-    }
-}
-
-pub fn transfer_paths(paths: &[String], dest_dir: &str, is_move: bool) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let from_buf = build_double_null_wide(paths);
-    let to_buf = build_double_null_wide(&[dest_dir.to_string()]);
-    let flags = (FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16;
-
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: if is_move { FO_MOVE } else { FO_COPY },
-        pFrom: PCWSTR(from_buf.as_ptr()),
-        pTo: PCWSTR(to_buf.as_ptr()),
-        fFlags: flags,
-        ..Default::default()
-    };
-
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 {
-        Err(format!("File operation failed with Win32 code {}", code))
     } else {
         Ok(())
     }
@@ -428,16 +428,6 @@ pub fn clipboard_get_files() -> Result<(Vec<String>, bool), String> {
         let _ = CloseClipboard();
         Ok((paths, is_cut))
     }
-}
-
-pub fn paste_from_clipboard(dest_dir: &str) -> Result<usize, String> {
-    let (paths, is_cut) = clipboard_get_files()?;
-    if paths.is_empty() {
-        return Ok(0);
-    }
-    let count = paths.len();
-    transfer_paths(&paths, dest_dir, is_cut)?;
-    Ok(count)
 }
 
 pub fn create_folder(parent_dir: &str, name: &str) -> Result<String, String> {

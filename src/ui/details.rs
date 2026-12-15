@@ -891,7 +891,10 @@ impl Explorer {
                 }
                 let state = this.tab().list.clone();
                 let max = f32::from(state.max_offset_for_scrollbar().y);
-                state.set_offset_from_scrollbar(point(px(0.), px(-((y - top) / height).clamp(0.0, 1.0) * max)));
+                let next = ((y - top) / height).clamp(0.0, 1.0) * max;
+                state.set_offset_from_scrollbar(point(px(0.), px(-next)));
+                // Keep the button down and move: the thumb follows (a drag that starts here).
+                this.thumb_drag = Some((y, next));
                 cx.notify();
             }))
             .child(self.scroll_arrow(true, from, to, seq, cx))

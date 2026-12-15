@@ -118,3 +118,19 @@ pub fn set(name: &str, value: Option<&str>) -> Result<(), String> {
         Err(format!("Registry write failed for {}: {}", name, status.0))
     }
 }
+
+/// A string value from HKEY_CLASSES_ROOT (e.g. a class's DefaultIcon).
+pub fn read_hkcr(path: &str, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_NOEXPAND};
+    let key = super::fs::to_wide_null(path);
+    let name_w = super::fs::to_wide_null(name);
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let flags = windows::Win32::System::Registry::REG_ROUTINE_FLAGS(RRF_RT_REG_SZ.0 | RRF_RT_REG_EXPAND_SZ.0 | RRF_NOEXPAND.0);
+    let status = unsafe { RegGetValueW(HKEY_CLASSES_ROOT, PCWSTR(key.as_ptr()), PCWSTR(name_w.as_ptr()), flags, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
+    if status.is_err() {
+        return None;
+    }
+    let len = (size as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..len.min(buf.len())]))
+}

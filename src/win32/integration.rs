@@ -100,8 +100,19 @@ fn delete_ours(path: &str) {
     }
 }
 
+/// The installed File Rexplorer (`%LOCALAPPDATA%\Programs\File Rexplorer`) when there is one,
+/// else this exe: registrations made from a build in `target\release` still point to the
+/// installed copy, which builds never move aside.
+pub fn installed_exe() -> std::path::PathBuf {
+    let installed = std::env::var("LOCALAPPDATA").ok().map(|d| std::path::Path::new(&d).join(r"Programs\File Rexplorer\file-rexplorer.exe"));
+    match installed {
+        Some(p) if p.is_file() => p,
+        _ => std::env::current_exe().unwrap_or_default(),
+    }
+}
+
 fn exe_path() -> String {
-    std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+    installed_exe().to_string_lossy().to_string()
 }
 
 fn notify_associations() {
@@ -157,9 +168,49 @@ pub fn set_default_manager(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn dialog_dll_path() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
+/// rexplorer_dialogs.dll, built by build.rs and carried inside the exe.
+static DIALOG_DLL_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rexplorer_dialogs.dll"));
+
+/// Writes the embedded dialogs DLL next to `exe` unless the same one is there already. A DLL that
+/// other apps still have loaded can't be overwritten but can be renamed: it is moved aside to
+/// `.oldN` (removed on a later start, see `update::cleanup_old`).
+pub fn ensure_dialog_dll(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     let dll = exe.parent()?.join(DIALOG_DLL);
+    if std::fs::read(&dll).is_ok_and(|b| b == DIALOG_DLL_BYTES) {
+        return Some(dll);
+    }
+    if dll.exists() {
+        let old = (1..).map(|n| dll.with_file_name(format!("{DIALOG_DLL}.old{n}"))).find(|p| !p.exists())?;
+        std::fs::rename(&dll, &old).ok()?;
+    }
+    std::fs::write(&dll, DIALOG_DLL_BYTES).ok()?;
+    Some(dll)
+}
+
+/// On start: keep the DLL next to this exe (and the installed one) current, so Open / Save
+/// dialogs of other apps use the matching File Rexplorer after an update.
+pub fn sync_dialog_dll() {
+    std::thread::spawn(|| {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = ensure_dialog_dll(&exe);
+        }
+        // Test instances leave the installed copy alone.
+        if is_test_instance() {
+            return;
+        }
+        let installed = installed_exe();
+        if std::env::current_exe().ok().as_deref() != Some(installed.as_path()) && installed.is_file() {
+            let _ = ensure_dialog_dll(&installed);
+        }
+    });
+}
+
+fn dialog_dll_path() -> Option<String> {
+    let exe = installed_exe();
+    let dll = exe.parent()?.join(DIALOG_DLL);
+    if !dll.is_file() {
+        ensure_dialog_dll(&exe)?;
+    }
     dll.is_file().then(|| dll.to_string_lossy().to_string())
 }
 

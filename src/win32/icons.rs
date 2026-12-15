@@ -626,7 +626,7 @@ fn extract_raw_hicon_for_window(target: &str) -> Option<HICON> {
                 let w = to_wide_null("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
                 SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_ok()
             }
-            "__recycle" => {
+            "__recycle" | "__recycle_empty" | "__recycle_full" => {
                 let w = to_wide_null("shell:::{645FF040-5081-101B-9F08-00AA002F954E}");
                 SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_ok()
             }
@@ -735,7 +735,11 @@ pub fn get_icon_png(target: &str, is_dir: bool, size: IconSize, thumb_px: i32) -
             "__gallery" => extract_shell_parsing_name("shell:::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", size)
                 .or_else(|| extract_known_folder_icon(&FOLDERID_Pictures, size)),
             "__thispc" => extract_shell_parsing_name("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", size),
+            "__network" => extract_shell_parsing_name("shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", size),
+            "__linux" => extract_shell_parsing_name(r"\\wsl.localhost", size).or_else(|| extract_shell_parsing_name("shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", size)),
             "__libraries" => extract_shell_parsing_name("shell:::{031E4825-7B94-4dc3-B131-E946B44C8DD5}", size),
+            "__recycle_empty" | "__recycle_full" => recycle_icon(target == "__recycle_full", size)
+                .or_else(|| extract_known_folder_icon(&FOLDERID_RecycleBinFolder, size)),
             "__recycle" => extract_known_folder_icon(&FOLDERID_RecycleBinFolder, size)
                 .or_else(|| extract_shell_parsing_name("shell:::{645FF040-5081-101B-9F08-00AA002F954E}", size)),
             "__desktop" => extract_known_folder_icon(&FOLDERID_Desktop, size),
@@ -773,5 +777,34 @@ pub fn get_icon_png(target: &str, is_dir: bool, size: IconSize, thumb_px: i32) -
             format!("file.{}", ext)
         };
         extract_path_icon(&dummy, FILE_ATTRIBUTE_NORMAL, true, size)
+    }
+}
+
+/// The Recycle Bin's empty / full icon (its `DefaultIcon` Empty / Full values, usually
+/// imageres.dll -55 / -54), at the size asked for.
+fn recycle_icon(full: bool, size: IconSize) -> Option<Vec<u8>> {
+    use windows::Win32::UI::Shell::SHDefExtractIconW;
+    let spec = super::settings::read_hkcr(r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon", if full { "Full" } else { "Empty" })
+        .unwrap_or_else(|| format!(r"C:\Windows\System32\imageres.dll,{}", if full { -54 } else { -55 }));
+    let spec = spec.trim().trim_matches('"');
+    let (file, idx) = match spec.rfind(',') {
+        Some(c) => (spec[..c].trim().trim_matches('"').to_string(), spec[c + 1..].trim().parse::<i32>().unwrap_or(0)),
+        None => (spec.to_string(), 0),
+    };
+    let file = file.replace("%SystemRoot%", &std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+    let px: u32 = match size {
+        IconSize::Small => 16,
+        IconSize::Large => 48,
+        _ => 256,
+    };
+    let w = to_wide_null(&file);
+    let mut hicon = HICON::default();
+    unsafe {
+        if SHDefExtractIconW(PCWSTR(w.as_ptr()), idx, 0, Some(&mut hicon), None, px).is_err() || hicon.is_invalid() {
+            return None;
+        }
+        let png = hicon_to_png(hicon);
+        let _ = DestroyIcon(hicon);
+        png
     }
 }

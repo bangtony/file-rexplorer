@@ -1,6 +1,6 @@
 [package]
 name = "file-rexplorer"
-version = "0.2.1"
+version = "0.3.0"
 description = "File Rexplorer — native Windows 11 File Explorer written in Rust with GPUI"
 authors = ["File Rexplorer"]
 edition = "2021"
@@ -9,7 +9,7 @@ edition = "2021"
 # Save / Select Folder dialog (built next to file-rexplorer.exe).
 [workspace]
 members = ["dialogs"]
-default-members = [".", "dialogs"]
+default-members = ["."]
 
 [dependencies]
 gpui = "0.3.0"
@@ -37,6 +37,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
@@ -54,6 +55,15 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Day-to-day builds (`cargo build --profile fast`): same optimizations, but code generation is
+# split over all cores (16 units, no cross-crate LTO) and incremental, so a rebuild takes
+# seconds instead of the single-threaded fat-LTO link. GitHub releases use `release`.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 # Local copy of GPUI's Windows backend: text is laid out and rasterized in
 # DirectWrite GDI Classic mode (whole-pixel advances, hinted glyphs), the same

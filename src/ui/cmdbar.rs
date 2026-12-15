@@ -226,6 +226,7 @@ impl Explorer {
         }
         match crate::win32::context_menu::create_shell_new_item(&dir, kind, ext, label) {
             Ok(created) => {
+                self.push_undo(super::interact::Undo::New { path: created.clone() });
                 self.pending_rename = Some(created.clone());
                 let tab = self.tab_mut();
                 tab.selected.clear();
@@ -441,7 +442,7 @@ impl Explorer {
         let tab = self.tab();
         let props_target = if tab.selected.len() == 1 { tab.selected.iter().next().cloned() } else if self.is_real_dir() { Some(tab.path.clone()) } else { None };
         let entries = vec![
-            menu::item("Undo", |this, _, cx| this.undo(cx)).icon(&ic::MENU_UNDO).disabled(!self.can_undo()).entry(),
+            menu::item(self.undo_label(), |this, _, cx| this.undo(cx)).icon(&ic::MENU_UNDO).disabled(!self.can_undo()).entry(),
             Entry::Sep,
             menu::item("Select all", |this, _, cx| {
                 let tab = this.tab_mut();
@@ -495,18 +496,12 @@ impl Explorer {
         }
         let dir = self.tab().path.clone();
         self.cut_paths.clear();
-        let task = cx.background_executor().spawn(async move { crate::win32::shell::paste_from_clipboard(&dir) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Err(e) = result {
-                    this.show_toast(e, cx);
-                }
-                this.refresh_clipboard_state();
-                this.refresh(cx);
-            });
-        })
-        .detach();
+        match crate::win32::shell::clipboard_get_files() {
+            Ok((paths, is_cut)) => self.start_transfer(paths, dir, is_cut, cx),
+            Err(e) => self.show_toast(e, cx),
+        }
+        self.refresh_clipboard_state();
+        cx.notify();
     }
 
     pub(super) fn copy_path(&mut self, cx: &mut Context<Self>) {
@@ -528,17 +523,12 @@ impl Explorer {
             self.run_modal(cx, move || crate::win32::recycle_bin::invoke_verb(hwnd, &paths, "delete"));
             return;
         }
-        let task = cx.background_executor().spawn(async move { crate::win32::shell::delete_paths(&paths, permanent) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Err(e) = result {
-                    this.show_toast(e, cx);
-                }
-                this.refresh(cx);
-            });
-        })
-        .detach();
+        if permanent {
+            // Like Explorer: deleting for good always asks first.
+            self.confirm_permanent_delete(paths, cx);
+            return;
+        }
+        self.start_delete(paths, cx);
     }
 
     fn empty_bin(&mut self, cx: &mut Context<Self>) {
@@ -669,7 +659,7 @@ impl Explorer {
         items.push(Entry::Sep);
         items.push(menu::item("Paste", |this, _, cx| this.paste(cx)).disabled(!real || !self.clipboard_has_files).entry());
         if self.can_undo() {
-            items.push(menu::item("Undo Rename", |this, _, cx| this.undo(cx)).shortcut("Ctrl+Z").entry());
+            items.push(menu::item(self.undo_label(), |this, _, cx| this.undo(cx)).shortcut("Ctrl+Z").entry());
         }
         if real {
             let p2 = path.clone();
